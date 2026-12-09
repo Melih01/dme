@@ -1,0 +1,40 @@
+//! Godot 4 extension for {{Name}}. Registers the `{{Name}}Client` node class; see the engine's
+//! docs/godot.md for the GDScript side.
+
+use godot::prelude::*;
+use sim_core::math::{Quat, Vec3};
+use sim_core::Sim;
+use sim_godot::GodotBinding;
+use {{name}}::{Input, Player, {{Name}}};
+
+struct {{Name}}Extension;
+
+#[gdextension]
+unsafe impl ExtensionLibrary for {{Name}}Extension {}
+
+/// `kind` values in `views()`; the Godot side picks a visual from it.
+pub const KIND_PLAYER: u32 = 0;
+
+pub struct {{Name}}Binding;
+
+impl GodotBinding for {{Name}}Binding {
+    type Game = {{Name}};
+
+    fn make_input(move_x: f32, move_z: f32, buttons: u32) -> Input {
+        let axis = |v: f32| (v.clamp(-1.0, 1.0) * 127.0) as i8;
+        Input { move_x: axis(move_x), move_z: axis(move_z), buttons: buttons as u8, _pad: 0 }
+    }
+
+    fn collect_views(sim: &Sim<{{Name}}>, emit: &mut dyn FnMut(u32, u32, Vec3, Quat)) {
+        let world = &sim.world;
+        for (e, p) in world.frame.iter::<Player>() {
+            if let Some(b) = world.physics.body(p.body) {
+                let t = b.translation();
+                let r = b.rotation();
+                emit(e.index, KIND_PLAYER, Vec3::new(t.x, t.y, t.z), Quat::from_xyzw(r.x, r.y, r.z, r.w));
+            }
+        }
+    }
+}
+
+sim_godot::client_class!({{Name}}Client, {{Name}}Binding);

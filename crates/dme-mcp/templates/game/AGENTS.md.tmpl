@@ -1,0 +1,61 @@
+# {{Name}}: agent guide
+
+A multiplayer game built on DME (deterministic, server-authoritative rollback netcode,
+{{git}}). Read this file before changing code or deploying.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/game` | Game rules (`{{name}}::{{Name}}` implements `sim_core::Game`). Deterministic code only. |
+| `crates/server` | One-line binaries: `{{name}}-server`, `{{name}}-bot`, `{{name}}-loadtest`, `dme-api`. |
+| `crates/godot` | Godot 4 extension (`{{Name}}Client` node). Not a default member. |
+| `godot/{{name}}.gdextension` | Copy into the Godot project together with the built library. |
+| `deploy/deploy.sh` | One-command deploy to a Debian/Ubuntu host over SSH. |
+
+## Commands
+
+```sh
+cargo test --release                                   # rules + determinism tests
+cargo clippy --all-targets                             # must stay free of disallowed_methods errors
+cargo run --release --bin {{name}}-server -- --lobby --identity target/dev-srv --port 7777 --players 2
+cargo run --release --bin {{name}}-bot -- --lobby 127.0.0.1:7777 --cert target/dev-srv.cert.der --id 1
+cargo build --release -p {{name}}-godot                # Godot extension (desktop)
+```
+
+## Determinism rules (never break these)
+
+All code reachable from `Game` methods runs on every client and the server and must produce
+bit-identical results:
+
+- Use `sim_core::math::scalar::*` instead of `f32::sin/cos/powf/exp/mul_add/...` (Clippy denies them).
+- Components and resources are `bytemuck::Pod`: no `Vec`, `String`, `Box`, references.
+- No `HashMap`/`HashSet` iteration, clocks, OS randomness, threads or I/O in game code. Randomness
+  only via `world.frame.rng()`.
+- Bump `const RULES` in `crates/game/src/lib.rs` whenever a change alters simulation results.
+- Keep `cargo test --release` green; the tests compare hashes of identical runs.
+
+Engine docs (also available through the `dme_guide` MCP tool): game, server, godot, backend, deploy.
+
+## MCP servers
+
+Configured in `.mcp.json` (Claude Code) and `.codex/config.toml` (Codex):
+
+- `dme`: `dme_guide` (engine docs), `dme_server_status` (live metrics of a deployed server),
+  `dme_join_ticket`, `dme_new_game`. Install once: `cargo install --git {{git}} dme-mcp`.
+- `context7`: current docs for rapier3d, godot-rust (gdext), quinn, sqlx, axum.
+- `github`: issues, PRs, releases. Needs a `GITHUB_PAT` environment variable.
+
+## Deploying
+
+The `deploy` skill (`.claude/skills/deploy`, `.agents/skills/deploy`) covers it. In short:
+
+```sh
+deploy/deploy.sh --host root@203.0.113.10 --players 4 [--with-api [--domain api.example.com]]
+```
+
+- Requires SSH key login to the host (root or passwordless sudo). Never ask for or type passwords.
+- Re-running is safe and keeps the server identity. Never delete `/var/lib/{{name}}/srv.key.der`
+  on the host: clients trust its certificate.
+- The client certificate lands in `deploy/out/<host>.cert.der`; copy it into the Godot project.
+- Never commit `*.key.der` files.

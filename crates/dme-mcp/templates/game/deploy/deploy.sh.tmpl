@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# Deploys the {{name}} dedicated server (and optionally the dme-api backend with PostgreSQL)
+# to a Debian or Ubuntu host over SSH. Safe to re-run: it updates the binaries and restarts the
+# services, and keeps the server identity (clients keep trusting the same certificate).
+#
+#   deploy/deploy.sh --host root@203.0.113.10 [options]
+#
+# Options:
+#   --host user@host          SSH destination (or a ~/.ssh/config alias). Key-based login; root or
+#                             passwordless sudo.
+#   --ssh-port 22             SSH port. Extra ssh options can be given in the DME_SSH_OPTS variable.
+#   --port 7777               Lobby UDP port.
+#   --match-ports 7800-7899   UDP port range for matches.
+#   --players 2               Players per match.
+#   --min-players N           Start with at least N players after --fill-wait seconds (default: --players).
+#   --fill-wait 8             Seconds to wait before starting with --min-players.
+#   --max-seconds 0           Match time limit in seconds (0: none).
+#   --status-port 8090        Metrics endpoint (HTTP). Keep it firewalled; read it over SSH.
+#   --with-api                Also install PostgreSQL and dme-api (accounts, friends, history, leaderboards).
+#   --domain api.example.com  With --with-api: serve the public API over HTTPS with Caddy.
+#                             The domain's DNS record must already point to the host.
+#   --dry-run                 Print the plan and exit without touching the host.
+#
+# Requirements: local git, cargo and ssh; a Debian 12+/Ubuntu 22.04+ host with outbound HTTPS
+# (for apt and rustup). The server builds from source; hosts with less than 3 GB RAM get a
+# 4 GB swap file. Output: deploy/out/<host>.cert.der, the certificate clients must embed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export COPYFILE_DISABLE=1  # no macOS metadata files in archives
+
+NAME="{{name}}"
+HOST="" SSH_PORT="" PORT=7777 MATCH_PORTS=7800-7899 PLAYERS=2 MIN_PLAYERS="" FILL_WAIT=8 MAX_SECONDS=0
+STATUS_PORT=8090 WITH_API=0 DOMAIN="" DRY_RUN=0
+
+die() { echo "deploy: $*" >&2; exit 1; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --host) HOST="$2"; shift 2 ;;
+    --ssh-port) SSH_PORT="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --match-ports) MATCH_PORTS="$2"; shift 2 ;;
+    --players) PLAYERS="$2"; shift 2 ;;
+    --min-players) MIN_PLAYERS="$2"; shift 2 ;;
+    --fill-wait) FILL_WAIT="$2"; shift 2 ;;
+    --max-seconds) MAX_SECONDS="$2"; shift 2 ;;
+    --status-port) STATUS_PORT="$2"; shift 2 ;;
+    --with-api) WITH_API=1; shift ;;
+    --domain) DOMAIN="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    *) die "unknown option $1 (see --help)" ;;
+  esac
+done
+[ -n "$HOST" ] || die "--host user@host is required"
+MIN_PLAYERS="${MIN_PLAYERS:-$PLAYERS}"
+[[ "$MATCH_PORTS" =~ ^[0-9]+-[0-9]+$ ]] || die "--match-ports must look like 7800-7899"
+[ -z "$DOMAIN" ] || [ "$WITH_API" = 1 ] || die "--domain requires --with-api"
+for n in "$PORT" "$PLAYERS" "$MIN_PLAYERS" "$FILL_WAIT" "$MAX_SECONDS" "$STATUS_PORT"; do
+  [[ "$n" =~ ^[0-9]+$ ]] || die "numeric option expected, got '$n'"
+done
+ADDRESS="${HOST#*@}"
+OUT="deploy/out/$ADDRESS.cert.der"
+
+echo "Deploying $NAME to $HOST"
+echo "  lobby        udp/$PORT, matches udp/$MATCH_PORTS, $PLAYERS players (min $MIN_PLAYERS after ${FILL_WAIT}s), time limit ${MAX_SECONDS}s"
+echo "  status       127.0.0.1:$STATUS_PORT on the host"
+[ "$WITH_API" = 1 ] && echo "  backend      PostgreSQL + dme-api${DOMAIN:+, https://$DOMAIN}"
+echo "  certificate  $OUT"
+[ "$DRY_RUN" = 1 ] && exit 0
+
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new)
+[ -n "$SSH_PORT" ] && SSH+=(-p "$SSH_PORT")
+# shellcheck disable=SC2206 # intentional word splitting of user-supplied options
+[ -n "${DME_SSH_OPTS:-}" ] && SSH+=($DME_SSH_OPTS)
+SSH+=("$HOST")
+"${SSH[@]}" true 2>/dev/null || die "cannot log in to $HOST with an SSH key. Run: ssh-copy-id $HOST"
+SUDO=""
+if [ "$("${SSH[@]}" id -u)" != 0 ]; then
+  "${SSH[@]}" sudo -n true 2>/dev/null || die "$HOST: the SSH user must be root or have passwordless sudo"
+  SUDO="sudo -n"
+fi
+
+# Source + vendored dependencies: the host needs no access to the engine repository.
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$STAGE/src"
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf - | tar -xf - -C "$STAGE/src"
+else
+  tar --exclude=./target --exclude=./deploy/out -cf - . | tar -xf - -C "$STAGE/src"
+fi
+echo "Vendoring dependencies..."
+(cd "$STAGE/src" && cargo vendor --quiet --versioned-dirs vendor >> .cargo/config.toml) || die "cargo vendor failed"
+tar -czf "$STAGE/src.tar.gz" -C "$STAGE/src" .
+echo "Uploading $(du -h "$STAGE/src.tar.gz" | cut -f1)..."
+"${SSH[@]}" "cat > /tmp/$NAME-src.tar.gz" < "$STAGE/src.tar.gz"
+
+echo "Building and installing on $HOST (the first build takes several minutes)..."
+"${SSH[@]}" $SUDO bash -s -- "$NAME" "$PORT" "$MATCH_PORTS" "$PLAYERS" "$MIN_PLAYERS" "$FILL_WAIT" \
+  "$MAX_SECONDS" "$STATUS_PORT" "$WITH_API" "${DOMAIN:-none}" <<'REMOTE'
+set -euo pipefail
+NAME=$1 PORT=$2 MATCH_PORTS=$3 PLAYERS=$4 MIN_PLAYERS=$5 FILL_WAIT=$6 MAX_SECONDS=$7 STATUS_PORT=$8
+WITH_API=$9 DOMAIN=${10}
+step() { echo "  - $*"; }
+command -v apt-get >/dev/null || { echo "only Debian/Ubuntu hosts are supported" >&2; exit 1; }
+export DEBIAN_FRONTEND=noninteractive
+
+step "system packages"
+apt-get update -qq
+apt-get install -y -qq build-essential pkg-config curl ca-certificates >/dev/null
+
+if [ "$(awk '/MemTotal/ {print $2}' /proc/meminfo)" -lt 3000000 ] && [ -z "$(swapon --show)" ]; then
+  step "adding a 4 GB swap file (/swapfile) for the build"
+  fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
+  grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+export RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo PATH=/opt/rust/cargo/bin:$PATH
+if [ ! -x /opt/rust/cargo/bin/rustup ]; then
+  step "installing Rust (rustup)"
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain none --no-modify-path
+fi
+
+id -u "$NAME" >/dev/null 2>&1 || useradd --system --home-dir "/var/lib/$NAME" --create-home --shell /usr/sbin/nologin "$NAME"
+install -d -o "$NAME" -g "$NAME" -m 750 "/var/lib/$NAME" "/var/lib/$NAME/results"
+install -d /opt/$NAME/bin /opt/$NAME/build
+
+step "building"
+rm -rf "/opt/$NAME/build/src" && mkdir -p "/opt/$NAME/build/src"
+tar -xzf "/tmp/$NAME-src.tar.gz" -C "/opt/$NAME/build/src" && rm -f "/tmp/$NAME-src.tar.gz"
+cd "/opt/$NAME/build/src"
+BINS=(--bin "$NAME-server")
+[ "$WITH_API" = 1 ] && BINS+=(--bin dme-api)
+CARGO_TARGET_DIR=/opt/$NAME/build/target cargo build --release --offline --quiet -p "$NAME-server" "${BINS[@]}"
+install -m 755 "/opt/$NAME/build/target/release/$NAME-server" /opt/$NAME/bin/
+[ "$WITH_API" = 1 ] && install -m 755 /opt/$NAME/build/target/release/dme-api /opt/$NAME/bin/
+
+ARGS="--lobby --identity /var/lib/$NAME/srv --port $PORT --players $PLAYERS --min-players $MIN_PLAYERS"
+ARGS="$ARGS --fill-wait $FILL_WAIT --match-ports $MATCH_PORTS --max-seconds $MAX_SECONDS"
+ARGS="$ARGS --status-port $STATUS_PORT --metrics-log /var/lib/$NAME/metrics.jsonl --results-dir /var/lib/$NAME/results"
+if [ "$WITH_API" = 1 ]; then
+  ARGS="$ARGS --accounts-url http://127.0.0.1:8082 --results-url http://127.0.0.1:8082/internal/matches?server=main"
+
+  step "PostgreSQL"
+  apt-get install -y -qq postgresql >/dev/null
+  systemctl enable --now postgresql >/dev/null 2>&1
+  runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='$NAME'" | grep -q 1 \
+    || runuser -u postgres -- createuser "$NAME"
+  runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_database WHERE datname='$NAME'" | grep -q 1 \
+    || runuser -u postgres -- createdb -O "$NAME" "$NAME"
+
+  cat > "/etc/systemd/system/$NAME-api.service" <<UNIT
+[Unit]
+Description=$NAME backend (dme-api)
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
+
+[Service]
+User=$NAME
+WorkingDirectory=/var/lib/$NAME
+Environment=DATABASE_URL=postgres://$NAME@/$NAME?host=/var/run/postgresql
+# The game server creates its identity key on first start; results are verified with it.
+ExecStartPre=/usr/bin/timeout 60 /bin/sh -c 'until [ -f /var/lib/$NAME/srv.key.der ]; do sleep 1; done'
+ExecStart=/opt/$NAME/bin/dme-api serve --listen 127.0.0.1:8081 --internal 127.0.0.1:8082 --server main:$NAME=/var/lib/$NAME/srv
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/$NAME
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+fi
+
+cat > "/etc/systemd/system/$NAME-server.service" <<UNIT
+[Unit]
+Description=$NAME game server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$NAME
+WorkingDirectory=/var/lib/$NAME
+ExecStart=/opt/$NAME/bin/$NAME-server $ARGS
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/$NAME
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+step "starting services"
+systemctl daemon-reload
+systemctl enable "$NAME-server" >/dev/null 2>&1
+systemctl restart "$NAME-server"
+if [ "$WITH_API" = 1 ]; then
+  systemctl enable "$NAME-api" >/dev/null 2>&1
+  systemctl restart "$NAME-api"
+fi
+
+if [ "$DOMAIN" != none ]; then
+  step "HTTPS for $DOMAIN (Caddy)"
+  apt-get install -y -qq caddy >/dev/null || {
+    echo "caddy is not in this distribution's repositories; install it (https://caddyserver.com/docs/install) and re-run" >&2
+    exit 1
+  }
+  mkdir -p /etc/caddy/conf.d
+  grep -q '^import /etc/caddy/conf.d/\*' /etc/caddy/Caddyfile 2>/dev/null \
+    || echo 'import /etc/caddy/conf.d/*' >> /etc/caddy/Caddyfile
+  cat > "/etc/caddy/conf.d/$NAME.caddy" <<CADDY
+$DOMAIN {
+	reverse_proxy 127.0.0.1:8081 {
+		header_up X-Real-IP {remote_host}
+	}
+}
+CADDY
+  systemctl enable --now caddy >/dev/null 2>&1
+  systemctl reload caddy
+fi
+
+if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
+  step "firewall (ufw)"
+  ufw allow "$PORT/udp" >/dev/null
+  ufw allow "${MATCH_PORTS/-/:}/udp" >/dev/null
+  [ "$DOMAIN" != none ] && { ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; }
+fi
+
+step "health check"
+for i in $(seq 30); do
+  [ -f "/var/lib/$NAME/srv.cert.der" ] && curl -fsS "http://127.0.0.1:$STATUS_PORT/status" >/dev/null 2>&1 && break
+  sleep 1
+done
+systemctl is-active --quiet "$NAME-server" || { journalctl -u "$NAME-server" -n 30 --no-pager; exit 1; }
+if [ "$WITH_API" = 1 ]; then
+  for i in $(seq 30); do curl -fsS http://127.0.0.1:8081/health >/dev/null 2>&1 && break; sleep 1; done
+  curl -fsS http://127.0.0.1:8081/health >/dev/null || { journalctl -u "$NAME-api" -n 30 --no-pager; exit 1; }
+fi
+echo "  - ok"
+REMOTE
+
+mkdir -p deploy/out
+"${SSH[@]}" $SUDO cat "/var/lib/$NAME/srv.cert.der" > "$OUT"
+[ -s "$OUT" ] || die "could not download the server certificate"
+
+cat <<DONE
+
+Deployed $NAME to $HOST.
+  Lobby        $ADDRESS:$PORT (UDP/QUIC). Open udp/$PORT and udp/$MATCH_PORTS in any cloud firewall.
+  Certificate  $OUT  (embed it in the client; pass it to connect_lobby)
+  Status       ssh $HOST curl -s 127.0.0.1:$STATUS_PORT/status  (keep tcp/$STATUS_PORT closed to the internet)
+  Logs         ssh $HOST journalctl -u $NAME-server -f
+DONE
+[ "$WITH_API" = 1 ] && echo "  API          ${DOMAIN:+https://$DOMAIN }(local: 127.0.0.1:8081 on the host; logs: journalctl -u $NAME-api)"
+exit 0

@@ -1,0 +1,4 @@
+//! Dedicated server; flags are documented in `sim_server::host`.
+fn main() -> std::io::Result<()> {
+    sim_server::host::main::<{{name}}::{{Name}}>()
+}

@@ -13,6 +13,7 @@ members = [
     "crates/sim-backend",
     "crates/sim-godot",
     "crates/sim-testkit",
+    "crates/dme-mcp",
 ]
 # `sim-godot` is excluded from the default set because it needs the Godot API bindings to build.
 default-members = [
@@ -27,6 +28,7 @@ default-members = [
     "crates/sim-server",
     "crates/sim-backend",
     "crates/sim-testkit",
+    "crates/dme-mcp",
 ]
 
 [workspace.dependencies]

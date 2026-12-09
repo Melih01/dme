@@ -370,6 +370,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dme-mcp"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde_json",
+ "sim-net",
+]
+
+[[package]]
 name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

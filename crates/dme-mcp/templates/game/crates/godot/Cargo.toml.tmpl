@@ -1,0 +1,17 @@
+[package]
+name = "{{name}}-godot"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "{{name}}_godot"
+crate-type = ["cdylib"]
+
+[dependencies]
+godot.workspace = true
+sim-core.workspace = true
+sim-godot.workspace = true
+{{name}}.workspace = true
+
+[lints]
+workspace = true

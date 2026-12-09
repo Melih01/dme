@@ -1,0 +1,191 @@
+//! {{Name}} game rules. Everything here runs inside the deterministic simulation on the server
+//! and on every client, so follow the rules in AGENTS.md ("Determinism rules").
+
+use bytemuck::{Pod, Zeroable};
+use sim_core::frame::LayoutBuilder;
+use sim_core::physics::rapier::{ColliderBuilder, RigidBodyBuilder, Vector};
+use sim_core::physics::BodyRef;
+use sim_core::{Game, SessionConfig, World};
+
+pub const BTN_JUMP: u8 = 1;
+const ALL_BUTTONS: u8 = BTN_JUMP;
+
+const MOVE_IMPULSE: f32 = 0.02;
+const JUMP_IMPULSE: f32 = 4.0;
+const JUMP_COOLDOWN: u16 = 30;
+const FALL_Y: f32 = -10.0;
+
+/// One player's input for one tick.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Input {
+    pub move_x: i8,
+    pub move_z: i8,
+    pub buttons: u8,
+    pub _pad: u8,
+}
+
+/// A player's ball. Components must be `Pod`: no pointers, `Vec` or `String`.
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Player {
+    pub slot: u32,
+    pub body: BodyRef,
+    pub jump_cooldown: u16,
+    pub _pad: u16,
+    pub falls: u32,
+}
+
+pub struct {{Name}};
+
+fn spawn_point(slot: u32) -> Vector {
+    Vector::new(-6.0 + (slot % 4) as f32 * 4.0, 1.0, -6.0 + (slot / 4) as f32 * 4.0)
+}
+
+impl Game for {{Name}} {
+    type Input = Input;
+
+    const NAME: &'static str = "{{name}}";
+    const MAX_ENTITIES: u32 = 256;
+    /// Bump whenever a rule change alters simulation results.
+    const RULES: u32 = 1;
+
+    fn register(layout: &mut LayoutBuilder) {
+        layout.component::<Player>("Player");
+    }
+
+    fn init(world: &mut World, config: &SessionConfig) {
+        world.physics.insert(
+            RigidBodyBuilder::fixed().translation(Vector::new(0.0, -0.5, 0.0)),
+            ColliderBuilder::cuboid(12.0, 0.5, 12.0),
+        );
+        for slot in 0..config.players as u32 {
+            let e = world.frame.spawn().expect("entity limit reached");
+            let body = world.physics.insert(
+                RigidBodyBuilder::dynamic().translation(spawn_point(slot)).linear_damping(0.5).can_sleep(false),
+                ColliderBuilder::ball(0.5).restitution(0.3).friction(0.8),
+            );
+            world.frame.insert(e, Player { slot, body, jump_cooldown: 0, _pad: 0, falls: 0 });
+        }
+    }
+
+    fn sanitize_input(input: &mut Input) -> bool {
+        let clean = Input {
+            move_x: input.move_x.max(-127),
+            move_z: input.move_z.max(-127),
+            buttons: input.buttons & ALL_BUTTONS,
+            _pad: 0,
+        };
+        let ok = clean == *input;
+        *input = clean;
+        ok
+    }
+
+    fn pre_physics(world: &mut World, inputs: &[Input]) {
+        let players: Vec<(sim_core::frame::Entity, Player)> = world.frame.iter::<Player>().map(|(e, p)| (e, *p)).collect();
+        for (e, mut p) in players {
+            let input = inputs[p.slot as usize];
+            p.jump_cooldown = p.jump_cooldown.saturating_sub(1);
+            if let Some(body) = world.physics.body_mut(p.body) {
+                let push = Vector::new(input.move_x as f32, 0.0, input.move_z as f32) * MOVE_IMPULSE;
+                body.apply_impulse(push, true);
+                if input.buttons & BTN_JUMP != 0 && p.jump_cooldown == 0 && body.translation().y < 0.6 {
+                    body.apply_impulse(Vector::new(0.0, JUMP_IMPULSE, 0.0), true);
+                    p.jump_cooldown = JUMP_COOLDOWN;
+                }
+            }
+            if let Some(slot) = world.frame.get_mut::<Player>(e) {
+                *slot = p;
+            }
+        }
+    }
+
+    fn post_physics(world: &mut World) {
+        let players: Vec<(sim_core::frame::Entity, Player)> = world.frame.iter::<Player>().map(|(e, p)| (e, *p)).collect();
+        for (e, p) in players {
+            let fell = world.physics.body(p.body).is_some_and(|b| b.translation().y < FALL_Y);
+            if fell {
+                if let Some(body) = world.physics.body_mut(p.body) {
+                    body.set_translation(spawn_point(p.slot), true);
+                    body.set_linvel(Vector::new(0.0, 0.0, 0.0), true);
+                }
+                if let Some(player) = world.frame.get_mut::<Player>(e) {
+                    player.falls += 1;
+                }
+            }
+        }
+    }
+
+    /// Score per slot when the time limit is reached: fewer falls is better.
+    fn outcome(world: &World, time_up: bool) -> Option<Vec<i64>> {
+        if !time_up {
+            return None;
+        }
+        let mut players: Vec<(u32, u32)> = world.frame.iter::<Player>().map(|(_, p)| (p.slot, p.falls)).collect();
+        players.sort_unstable();
+        Some(players.into_iter().map(|(_, falls)| -(falls as i64)).collect())
+    }
+}
+
+/// Scripted input for bots, load tests and determinism tests (integer math only).
+pub fn bot_input(seed: u32, slot: u32, tick: u32) -> Input {
+    fn mix(mut x: u32) -> u32 {
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7feb_352d);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846c_a68b);
+        x ^ (x >> 16)
+    }
+    let phase = mix(seed ^ slot.wrapping_mul(0x9e37_79b9) ^ (tick / 20).wrapping_mul(0x85eb_ca6b));
+    Input {
+        move_x: ((phase & 0xff) as i32 - 128).clamp(-127, 127) as i8,
+        move_z: (((phase >> 8) & 0xff) as i32 - 128).clamp(-127, 127) as i8,
+        buttons: if mix(phase ^ tick).is_multiple_of(40) { BTN_JUMP } else { 0 },
+        _pad: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sim_core::Sim;
+
+    const CFG: SessionConfig = SessionConfig { seed: 7, players: 4 };
+
+    fn inputs(tick: u32) -> Vec<Input> {
+        (0..CFG.players as u32).map(|slot| bot_input(1, slot, tick)).collect()
+    }
+
+    #[test]
+    fn same_inputs_produce_the_same_state() {
+        let mut a = Sim::<{{Name}}>::new(CFG);
+        let mut b = Sim::<{{Name}}>::new(CFG);
+        for _ in 0..1200 {
+            let i = inputs(a.tick());
+            a.step(&i);
+            b.step(&i);
+            assert_eq!(a.hash(), b.hash(), "diverged at tick {}", a.tick());
+        }
+    }
+
+    #[test]
+    fn save_and_load_replays_identically() {
+        let mut sim = Sim::<{{Name}}>::new(CFG);
+        for _ in 0..300 {
+            let i = inputs(sim.tick());
+            sim.step(&i);
+        }
+        let snapshot = sim.save();
+        for _ in 0..300 {
+            let i = inputs(sim.tick());
+            sim.step(&i);
+        }
+        let expected = sim.hash();
+        sim.load(&snapshot);
+        for _ in 0..300 {
+            let i = inputs(sim.tick());
+            sim.step(&i);
+        }
+        assert_eq!(sim.hash(), expected);
+    }
+}

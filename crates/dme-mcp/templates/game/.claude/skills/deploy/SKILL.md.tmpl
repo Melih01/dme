@@ -1,0 +1,37 @@
+---
+name: deploy
+description: Deploy or update the {{name}} game server (and optionally its dme-api backend) on a remote Debian/Ubuntu host over SSH, then verify it is healthy. Use when the user asks to deploy, ship, release, update or restart the server, or to put the game online.
+---
+
+# Deploy {{name}}
+
+1. **Collect parameters** from the user's request. Required: the SSH destination (`user@host`).
+   Optional: players per match (`--players`), `--min-players`, `--max-seconds`, lobby `--port`
+   (default 7777), `--match-ports` (default 7800-7899), backend (`--with-api`), HTTPS domain
+   for the backend (`--domain`, needs `--with-api`). If the host is missing, ask for it; do not guess.
+
+2. **Pre-flight** (stop and report if any fails):
+   - `cargo test --release` passes.
+   - `ssh -o BatchMode=yes <host> true` works. If not, tell the user to run
+     `ssh-copy-id <host>`; never ask for or type a password.
+   - With `--domain`, its DNS A record must point to the host (`dig +short <domain>`).
+
+3. **Deploy**: `bash deploy/deploy.sh --host <host> [options]`. Run it in the background or with
+   a long timeout: the first build on a fresh host takes 5-15 minutes. Use `--dry-run` first if
+   the user asked to preview.
+
+4. **Verify**:
+   - Call the `dme_server_status` MCP tool with `ssh` set to the host (or run
+     `ssh <host> curl -s 127.0.0.1:8090/status`) and check that the JSON has a recent sample.
+   - Optionally run a bot against it from this machine:
+     `cargo run --release --bin {{name}}-bot -- --lobby <address>:<port> --cert deploy/out/<address>.cert.der --id 1 --seconds 10`
+     (it waits in the queue until the match fills; use `--players 1` deployments to test alone).
+   - On failure, read `ssh <host> journalctl -u {{name}}-server -n 100 --no-pager`
+     (and `{{name}}-api` with the backend), fix the cause and re-run the script.
+
+5. **Report** to the user: lobby address and port, certificate path
+   (`deploy/out/<address>.cert.der`, which must ship inside the client), backend URL if any,
+   and that cloud provider firewalls must allow the UDP ports.
+
+Rules: re-running is safe; never delete `/var/lib/{{name}}/srv.*.der` on the host, never commit
+`*.key.der`, never open the status port (8090) to the internet.

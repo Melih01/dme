@@ -1,0 +1,19 @@
+[package]
+name = "dme-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "MCP server that helps AI coding agents (Claude Code, Codex) build and run games on DME"
+
+[[bin]]
+name = "dme-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+blake3.workspace = true
+
+[dev-dependencies]
+sim-net.workspace = true
+
+[lints]
+workspace = true

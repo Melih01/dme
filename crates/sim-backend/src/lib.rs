@@ -7,6 +7,7 @@
 //! and writes everything in a single transaction.
 
 pub mod api;
+pub mod cli;
 pub mod rules;
 pub mod secret;
 pub mod store;

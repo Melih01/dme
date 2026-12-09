@@ -1,0 +1,19 @@
+; Copy this file into your Godot project and the built libraries into its bin/ folder:
+;   cargo build --release -p {{name}}-godot          (desktop)
+;   cargo ndk -t arm64-v8a build --release -p {{name}}-godot   (Android)
+[configuration]
+entry_symbol = "gdext_rust_init"
+compatibility_minimum = 4.5
+reloadable = true
+
+[libraries]
+windows.debug.x86_64 = "res://bin/{{name}}_godot.dll"
+windows.release.x86_64 = "res://bin/{{name}}_godot.dll"
+linux.debug.x86_64 = "res://bin/lib{{name}}_godot.so"
+linux.release.x86_64 = "res://bin/lib{{name}}_godot.so"
+macos.debug = "res://bin/lib{{name}}_godot.dylib"
+macos.release = "res://bin/lib{{name}}_godot.dylib"
+android.debug.arm64 = "res://bin/android/arm64-v8a/lib{{name}}_godot.so"
+android.release.arm64 = "res://bin/android/arm64-v8a/lib{{name}}_godot.so"
+ios.debug = "res://bin/ios/lib{{name}}_godot.ios.xcframework"
+ios.release = "res://bin/ios/lib{{name}}_godot.ios.xcframework"

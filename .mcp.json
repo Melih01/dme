@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "dme": {
+      "command": "cargo",
+      "args": ["run", "--quiet", "--release", "-p", "dme-mcp"]
+    },
+    "context7": {
+      "type": "http",
+      "url": "https://mcp.context7.com/mcp"
+    },
+    "github": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer ${GITHUB_PAT:-}"
+      }
+    }
+  }
+}

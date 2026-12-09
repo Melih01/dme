@@ -1,0 +1,13 @@
+# Project-scoped Codex settings (loaded when the project is trusted).
+# Install the dme server once: cargo install --git {{git}} dme-mcp
+
+[mcp_servers.dme]
+command = "dme-mcp"
+
+[mcp_servers.context7]
+url = "https://mcp.context7.com/mcp"
+
+# Needs a GitHub personal access token in the GITHUB_PAT environment variable.
+[mcp_servers.github]
+url = "https://api.githubcopilot.com/mcp/"
+bearer_token_env_var = "GITHUB_PAT"

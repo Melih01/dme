@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/game", "crates/server", "crates/godot"]
+# The Godot extension needs the Godot API bindings; build it with `cargo build -p {{name}}-godot`.
+default-members = ["crates/game", "crates/server"]
+
+[workspace.dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+sim-core = { git = "{{git}}", branch = "main" }
+sim-server = { git = "{{git}}", branch = "main" }
+sim-backend = { git = "{{git}}", branch = "main" }
+sim-godot = { git = "{{git}}", branch = "main" }
+godot = { version = "0.5", features = ["api-4-5"] }
+{{name}} = { path = "crates/game" }
+
+# Deterministic simulation code must not call std float functions (see clippy.toml).
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+
+# Same optimization level everywhere, so tests exercise the same code as release builds.
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -5,7 +5,8 @@ description: Deploy or update the {{name}} game server (and optionally its dme-a
 
 # Deploy {{name}}
 
-1. **Collect parameters** from the user's request. Required: the SSH destination (`user@host`).
+1. **Collect parameters** from the user's request. Required: the SSH destination (`user@host`,
+   or an alias from `~/.ssh/config`; `--ssh-port` for a non-standard port).
    Optional: players per match (`--players`), `--min-players`, `--max-seconds`, lobby `--port`
    (default 7777), `--match-ports` (default 7800-7899), backend (`--with-api`), HTTPS domain
    for the backend (`--domain`, needs `--with-api`). If the host is missing, ask for it; do not guess.
@@ -21,7 +22,7 @@ description: Deploy or update the {{name}} game server (and optionally its dme-a
    the user asked to preview.
 
 4. **Verify**:
-   - Call the `dme_server_status` MCP tool with `ssh` set to the host (or run
+   - Call the `dme_server_status` MCP tool with `ssh` set to the host (`ssh_port` if not 22; or run
      `ssh <host> curl -s 127.0.0.1:8090/status`) and check that the JSON has a recent sample.
    - Optionally run a bot against it from this machine:
      `cargo run --release --bin {{name}}-bot -- --lobby <address>:<port> --cert deploy/out/<address>.cert.der --id 1 --seconds 10`

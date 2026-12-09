@@ -21,6 +21,9 @@ encrypted QUIC (or plain UDP for development).
   optional PostgreSQL backend (accounts, profiles, match history, leaderboards, Elo).
 - **Godot 4 integration**: one macro turns your game into a Godot `Node` class with
   interpolation and misprediction smoothing.
+- **AI-agent ready**: an MCP server (`dme-mcp`) for Claude Code and Codex that scaffolds game
+  projects, serves the engine docs and checks live servers; generated projects deploy to a VPS
+  with one command or one prompt.
 
 ## Crates
 
@@ -37,7 +40,21 @@ encrypted QUIC (or plain UDP for development).
 | `sim-server` | Ready-made headless server, bot and load-test entry points for any `Game` |
 | `sim-backend` | Optional PostgreSQL backend service (`dme-api`) |
 | `sim-godot` | Godot 4 bridge (`GodotBinding` trait and `client_class!` macro) |
+| `dme-mcp` | MCP server for AI coding agents and the game project template |
 | `sim-testkit` | Internal test fixture (not published) |
+
+## Quick start
+
+The fastest way to start is a generated project with rules, server binaries, a Godot
+extension, agent files and a deploy script:
+
+```sh
+cargo install --git https://github.com/Melih01/dme dme-mcp
+dme-mcp new ./space_race space_race
+cd space_race && cargo test --release
+```
+
+Or let an agent do it (see [Using with Claude Code and Codex](#using-with-claude-code-and-codex)).
 
 ## Installation
 
@@ -194,6 +211,54 @@ In GDScript, add a `MyGameClient` node, call `start_offline(players, seed)` or
 Static level geometry can be authored in Godot and exported with
 [`tools/godot/export_colliders.gd`](tools/godot/export_colliders.gd); load it with
 `sim_core::physics::level::Level::parse` and pass it via `Game::CONTENT`.
+
+## Using with Claude Code and Codex
+
+1. Install the MCP server and register it once:
+
+   ```sh
+   cargo install --git https://github.com/Melih01/dme dme-mcp
+   claude mcp add --scope user dme -- dme-mcp
+   codex mcp add dme -- dme-mcp
+   ```
+
+2. Ask: *"Create a new DME game called space_race in ~/games/space_race where players push each
+   other off a platform."*
+
+The `dme` server provides `dme_new_game`, `dme_guide` (engine docs), `dme_server_status` (live
+metrics) and `dme_join_ticket`. Generated projects also come with `AGENTS.md` / `CLAUDE.md`,
+project MCP config for both agents (`.mcp.json`, `.codex/config.toml`) with the `dme`,
+[Context7](https://context7.com) (current rapier, godot-rust, quinn, sqlx docs) and GitHub servers,
+and a `deploy` skill. Details: [docs/ai-agents.md](docs/ai-agents.md).
+
+## Deploying
+
+Generated projects deploy to a Debian/Ubuntu server over SSH. The server builds from vendored
+sources and needs no access to this repository:
+
+```sh
+deploy/deploy.sh --host root@203.0.113.10 --players 4 --with-api --domain api.example.com
+```
+
+It installs Rust, builds, sets up hardened systemd services (game server in lobby mode;
+with `--with-api` PostgreSQL and `dme-api`; with `--domain` HTTPS via Caddy), health-checks them
+and downloads the server certificate clients must embed. Re-running updates in place.
+
+With an agent, one prompt is enough; the project's `deploy` skill runs the tests, the script and
+a status check:
+
+```sh
+claude -p "Deploy to root@203.0.113.10 with 4 players per match" --allowedTools "Bash,Read,Skill,mcp__dme__dme_server_status"
+codex exec --sandbox danger-full-access "Deploy to root@203.0.113.10 with 4 players per match"
+```
+
+Prerequisites, options and operations: [docs/deploy.md](docs/deploy.md).
+
+## Documentation
+
+[Game rules](docs/game.md) · [Server, bots, load tests](docs/server.md) ·
+[Godot client](docs/godot.md) · [Backend](docs/backend.md) · [Deploy](docs/deploy.md) ·
+[AI agents](docs/ai-agents.md)
 
 ## Rules for simulation code
 

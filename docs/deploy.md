@@ -55,14 +55,14 @@ skill runs the tests, checks SSH access, runs the script, verifies the server wi
 ```sh
 claude -p "Deploy the server to root@203.0.113.10 with 4 players per match and the backend on api.example.com" \
   --allowedTools "Bash,Read,Skill,mcp__dme__dme_server_status"
-codex exec --full-auto "Deploy the server to root@203.0.113.10 with 4 players per match and the backend on api.example.com"
+codex exec --sandbox danger-full-access "Deploy the server to root@203.0.113.10 with 4 players per match and the backend on api.example.com"
 ```
 
 Or interactively: open `claude` / `codex` in the project and write the same sentence.
-Codex's sandbox blocks network access by default: `--full-auto` keeps writes inside the
-project, so allow network access for SSH (for example `--sandbox danger-full-access` or
-`sandbox_workspace_write.network_access = true` in `.codex/config.toml`) if the run stops at the
-SSH step.
+
+Deploying needs SSH, network access and writes outside the project (`~/.cargo`), so Codex has to
+run without its sandbox (`--sandbox danger-full-access`, or approve the commands interactively),
+and Claude Code needs `Bash` allowed. Only do this in a project you trust.
 
 ## Operating
 
@@ -70,7 +70,7 @@ SSH step.
 ssh root@host journalctl -u <game>-server -f          # logs
 ssh root@host curl -s 127.0.0.1:8090/status           # metrics (or the dme_server_status tool)
 ssh root@host systemctl restart <game>-server
-ssh root@host sudo -u <game> env DATABASE_URL='postgres://<game>@/<game>?host=/var/run/postgresql' /opt/<game>/bin/dme-api ban 42 24 cheating
+ssh root@host sudo -u <game> env DATABASE_URL='postgres://<game>@localhost/<game>?host=/var/run/postgresql' /opt/<game>/bin/dme-api ban 42 24 cheating
 ```
 
 Replays and results accumulate in `/var/lib/<game>/results`, metrics in `metrics.jsonl`;

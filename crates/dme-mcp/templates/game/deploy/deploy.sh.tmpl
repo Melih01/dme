@@ -90,7 +90,13 @@ else
   tar --exclude=./target --exclude=./deploy/out -cf - . | tar -xf - -C "$STAGE/src"
 fi
 echo "Vendoring dependencies..."
-(cd "$STAGE/src" && cargo vendor --quiet --versioned-dirs vendor >> .cargo/config.toml) || die "cargo vendor failed"
+if ! (cd "$STAGE/src" && cargo vendor --versioned-dirs vendor > "$STAGE/vendor.toml" 2> "$STAGE/vendor.log"); then
+  cat "$STAGE/vendor.log" >&2
+  die "cargo vendor failed"
+fi
+grep -q vendored-sources "$STAGE/vendor.toml" || die "cargo vendor printed no source configuration"
+mkdir -p "$STAGE/src/.cargo"
+{ echo; cat "$STAGE/vendor.toml"; } >> "$STAGE/src/.cargo/config.toml"
 tar -czf "$STAGE/src.tar.gz" -C "$STAGE/src" .
 echo "Uploading $(du -h "$STAGE/src.tar.gz" | cut -f1)..."
 "${SSH[@]}" "cat > /tmp/$NAME-src.tar.gz" < "$STAGE/src.tar.gz"
@@ -127,7 +133,7 @@ install -d /opt/$NAME/bin /opt/$NAME/build
 
 step "building"
 rm -rf "/opt/$NAME/build/src" && mkdir -p "/opt/$NAME/build/src"
-tar -xzf "/tmp/$NAME-src.tar.gz" -C "/opt/$NAME/build/src" && rm -f "/tmp/$NAME-src.tar.gz"
+tar --warning=no-unknown-keyword -xzf "/tmp/$NAME-src.tar.gz" -C "/opt/$NAME/build/src" && rm -f "/tmp/$NAME-src.tar.gz"
 cd "/opt/$NAME/build/src"
 BINS=(--bin "$NAME-server")
 [ "$WITH_API" = 1 ] && BINS+=(--bin dme-api)
@@ -158,7 +164,7 @@ Wants=network-online.target postgresql.service
 [Service]
 User=$NAME
 WorkingDirectory=/var/lib/$NAME
-Environment=DATABASE_URL=postgres://$NAME@/$NAME?host=/var/run/postgresql
+Environment=DATABASE_URL=postgres://$NAME@localhost/$NAME?host=/var/run/postgresql
 # The game server creates its identity key on first start; results are verified with it.
 ExecStartPre=/usr/bin/timeout 60 /bin/sh -c 'until [ -f /var/lib/$NAME/srv.key.der ]; do sleep 1; done'
 ExecStart=/opt/$NAME/bin/dme-api serve --listen 127.0.0.1:8081 --internal 127.0.0.1:8082 --server main:$NAME=/var/lib/$NAME/srv
@@ -251,13 +257,14 @@ mkdir -p deploy/out
 "${SSH[@]}" $SUDO cat "/var/lib/$NAME/srv.cert.der" > "$OUT"
 [ -s "$OUT" ] || die "could not download the server certificate"
 
+SSH_HINT="ssh ${SSH_PORT:+-p $SSH_PORT }$HOST"
 cat <<DONE
 
 Deployed $NAME to $HOST.
   Lobby        $ADDRESS:$PORT (UDP/QUIC). Open udp/$PORT and udp/$MATCH_PORTS in any cloud firewall.
   Certificate  $OUT  (embed it in the client; pass it to connect_lobby)
-  Status       ssh $HOST curl -s 127.0.0.1:$STATUS_PORT/status  (keep tcp/$STATUS_PORT closed to the internet)
-  Logs         ssh $HOST journalctl -u $NAME-server -f
+  Status       $SSH_HINT curl -s 127.0.0.1:$STATUS_PORT/status  (keep tcp/$STATUS_PORT closed to the internet)
+  Logs         $SSH_HINT journalctl -u $NAME-server -f
 DONE
 [ "$WITH_API" = 1 ] && echo "  API          ${DOMAIN:+https://$DOMAIN }(local: 127.0.0.1:8081 on the host; logs: journalctl -u $NAME-api)"
 exit 0

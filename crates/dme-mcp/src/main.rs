@@ -148,6 +148,7 @@ DME server's --status-port. Give `ssh` (user@host) to query a deployed server th
                 "type": "object",
                 "properties": {
                     "ssh": { "type": "string", "description": "SSH destination, e.g. root@203.0.113.10 (key-based login)" },
+                    "ssh_port": { "type": "integer", "description": "SSH port if not 22" },
                     "port": { "type": "integer", "description": "Status port on the host", "default": 8090 },
                     "url": { "type": "string", "description": "Direct URL instead of SSH, e.g. http://127.0.0.1:8090/status" }
                 }
@@ -225,8 +226,17 @@ fn server_status(args: &Value) -> Result<String, String> {
     if host.starts_with('-') || host.contains(char::is_whitespace) {
         return Err("invalid ssh destination".into());
     }
-    let output = std::process::Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host])
+    let mut ssh = std::process::Command::new("ssh");
+    ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+    if let Some(p) = args.get("ssh_port").and_then(Value::as_u64) {
+        ssh.args(["-p", &p.to_string()]);
+    }
+    // Same extra options as deploy/deploy.sh (e.g. "-i ~/.ssh/game_key").
+    if let Ok(extra) = std::env::var("DME_SSH_OPTS") {
+        ssh.args(extra.split_whitespace());
+    }
+    let output = ssh
+        .arg(host)
         .arg(format!("curl -fsS --max-time 5 http://127.0.0.1:{port}/status"))
         .output()
         .map_err(|e| format!("could not run ssh: {e}"))?;

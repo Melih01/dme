@@ -64,7 +64,8 @@ Non-interactive (CI or a single command):
 
 ```sh
 claude -p "Deploy to root@203.0.113.10 with 4 players per match" --allowedTools "Bash,Read,Skill,mcp__dme__dme_server_status"
-codex exec --full-auto "Deploy to root@203.0.113.10 with 4 players per match"
+codex exec --sandbox danger-full-access "Deploy to root@203.0.113.10 with 4 players per match"
 ```
 
-See the `deploy` guide for prerequisites (SSH key access, firewall) and Codex sandbox notes.
+Deploying needs SSH and network access, hence `--sandbox danger-full-access` for Codex. See the
+`deploy` guide for prerequisites (SSH key access, firewall).

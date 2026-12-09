@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> { sim_backend::cli::main() }
 ## Running
 
 ```sh
-export DATABASE_URL=postgres://mygame@/mygame?host=/var/run/postgresql
+export DATABASE_URL=postgres://mygame@localhost/mygame?host=/var/run/postgresql
 dme-api serve --listen 127.0.0.1:8081 --internal 127.0.0.1:8082 \
   --server main:mygame=/var/lib/mygame/srv
 ```

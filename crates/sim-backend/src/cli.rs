@@ -9,7 +9,7 @@
 //! ```
 //!
 //! The database address is read from the `DATABASE_URL` environment variable
-//! (e.g. `postgres://dme@/dme?host=/var/run/postgresql`, a Unix socket; no password needed).
+//! (e.g. `postgres://dme@localhost/dme?host=/var/run/postgresql`, a Unix socket; no password needed).
 //!
 //! ```text
 //! dme-api serve [--listen 127.0.0.1:8081] [--internal 127.0.0.1:8082] [--pool 16]

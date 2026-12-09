@@ -1407,6 +1407,146 @@ impl<T: Transport> SocialClient<T> {
     }
 }
 
+/// Escaped string for JSON text.
+fn json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+impl<T: Transport> SocialClient<T> {
+    /// JSON summary of the state, for user interfaces (Godot, the browser gateway):
+    /// `{"state": 1 connecting | 2 ready | 3 rejected, "reject": REJECT_* (state 3), "id", "code",
+    ///   "name", "result": [seq, code, "description"], "pending", "room": null | {"id", "name",
+    ///   "owner", "max", "public", "playing", "members": [{"id", "name"}]}, "friends": [{"id",
+    ///   "name", "status", "room"}], "incoming": [...], "outgoing": [...], "search": [...],
+    ///   "rooms": [{"id", "name", "owner_name", "members", "max"}], "invites": [{"id", "name"}],
+    ///   "invited": [id], "match": match id | 0}`.
+    /// Ids are written as strings because they are large numbers.
+    pub fn json(&self) -> String {
+        let c = self;
+        let (state, reject) = match c.status() {
+            SocialStatus::Connecting => (1, 0),
+            SocialStatus::Ready => (2, 0),
+            SocialStatus::Rejected(reason) => (3, reason),
+        };
+        let mut o = String::with_capacity(1024);
+        o.push_str(&format!("{{\"state\":{state},\"reject\":{reject},\"id\":\"{}\",\"code\":", c.id));
+        json_str(&mut o, &c.friend_code());
+        o.push_str(",\"name\":");
+        json_str(&mut o, &c.name);
+        o.push_str(&format!(",\"result\":[{},{},", c.result.0, c.result.1));
+        json_str(&mut o, describe_result(c.result.1));
+        o.push_str(&format!("],\"pending\":{},\"room\":", c.pending()));
+        match &c.room {
+            None => o.push_str("null"),
+            Some(r) => {
+                o.push_str(&format!("{{\"id\":{},\"name\":", r.id));
+                json_str(&mut o, &r.name);
+                o.push_str(&format!(
+                    ",\"owner\":\"{}\",\"max\":{},\"public\":{},\"playing\":{},\"members\":[",
+                    r.owner, r.max, r.public, r.playing
+                ));
+                for (i, m) in r.members.iter().enumerate() {
+                    if i > 0 {
+                        o.push(',');
+                    }
+                    o.push_str(&format!("{{\"id\":\"{}\",\"name\":", m.id));
+                    json_str(&mut o, &m.name);
+                    o.push('}');
+                }
+                o.push_str("]}");
+            }
+        }
+        // "search": the last player search; `status` is the relationship (0 none, 1 friend, 2 request sent, 3 request received).
+        for (key, list) in [("friends", &c.friends), ("incoming", &c.incoming), ("outgoing", &c.outgoing), ("search", &c.search)] {
+            o.push_str(&format!(",\"{key}\":["));
+            for (i, f) in list.iter().enumerate() {
+                if i > 0 {
+                    o.push(',');
+                }
+                o.push_str(&format!("{{\"id\":\"{}\",\"status\":{},\"room\":{},\"name\":", f.id, f.status, f.room));
+                json_str(&mut o, &f.name);
+                o.push('}');
+            }
+            o.push(']');
+        }
+        o.push_str(",\"rooms\":[");
+        for (i, r) in c.rooms.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str(&format!("{{\"id\":{},\"members\":{},\"max\":{},\"name\":", r.id, r.members, r.max));
+            json_str(&mut o, &r.name);
+            o.push_str(",\"owner_name\":");
+            json_str(&mut o, &r.owner_name);
+            o.push('}');
+        }
+        o.push_str("],\"invites\":[");
+        for (i, f) in c.invites.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str(&format!("{{\"id\":\"{}\",\"name\":", f.id));
+            json_str(&mut o, &f.name);
+            o.push('}');
+        }
+        o.push_str("],\"invited\":[");
+        for (i, id) in c.invited.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            o.push_str(&format!("\"{id}\""));
+        }
+        o.push_str(&format!("],\"match\":{}}}", c.assignment.map_or(0, |a| a.match_id)));
+        o
+    }
+
+    /// Sends a command given as text; returns its sequence number (the result arrives in
+    /// `json().result`) or -1 for an invalid request. Operations: `name <name>`,
+    /// `add <player name>`, `add_code <friend code>` (via QR), `add_id <id>`, `search <query>`,
+    /// `delete_account`, `accept <id>`, `remove <id>`, `create <max>|<1 public, 0 private>|<name>`,
+    /// `join <room>`, `leave`, `start`, `invite <id>`, `invite_accept <id>`, `invite_decline <id>`.
+    pub fn text_command(&mut self, op: &str, arg: &str) -> i64 {
+        let c = self;
+        let id = || arg.trim().parse::<u64>().ok();
+        let seq = match op {
+            "name" => Some(c.set_name(arg)),
+            "add" => c.add_friend_by_name(arg),
+            "add_code" => c.add_friend(arg),
+            "add_id" => id().map(|id| c.add_friend_id(id)),
+            "search" => Some(c.search_players(arg)),
+            "delete_account" => Some(c.delete_account()),
+            "accept" => id().map(|id| c.accept_friend(id)),
+            "remove" => id().map(|id| c.remove_friend(id)),
+            "create" => {
+                let mut parts = arg.splitn(3, '|');
+                let max = parts.next().and_then(|v| v.trim().parse::<u8>().ok());
+                let public = parts.next().map(|v| v.trim() != "0");
+                match (max, public) {
+                    (Some(max), Some(public)) => Some(c.create_room(parts.next().unwrap_or(""), max, public)),
+                    _ => None,
+                }
+            }
+            "join" => arg.trim().parse::<u32>().ok().map(|id| c.join_room(id)),
+            "leave" => Some(c.leave_room()),
+            "start" => Some(c.start_match()),
+            "invite" => id().map(|id| c.invite(id)),
+            "invite_accept" => id().map(|id| c.accept_invite(id)),
+            "invite_decline" => id().map(|id| c.decline_invite(id)),
+            _ => None,
+        };
+        seq.map_or(-1, |s| s as i64)
+    }
+}
+
 /// Player-facing (English) description of a result code.
 pub fn describe_result(code: u8) -> &'static str {
     match code {

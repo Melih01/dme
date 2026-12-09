@@ -212,6 +212,12 @@ Static level geometry can be authored in Godot and exported with
 [`tools/godot/export_colliders.gd`](tools/godot/export_colliders.gd); load it with
 `sim_core::physics::level::Level::parse` and pass it via `Game::CONTENT`.
 
+## Example game
+
+[Skirmish](https://github.com/Melih01/dme-fps) is a complete first-person deathmatch on DME: the
+same rules run on the server, in a Godot 4 client and in the browser (WebAssembly + Three.js,
+through a WebSocket gateway), with rooms, friends, quick matchmaking and a one-command deploy.
+
 ## Using with Claude Code and Codex
 
 1. Install the MCP server and register it once:

@@ -69,6 +69,9 @@ func _process(_delta: float) -> void:
         pass                         # move or spawn the node for id v[i]
 ```
 
+First-person games also send view angles: implement `GodotBinding::make_aimed_input(move_x,
+move_z, buttons, yaw, pitch)` and call `client.set_aim(yaw, pitch)` (radians) next to `set_input`.
+
 Other methods: `connect_quic(address, cert)`, `connect_to_server(address)` (plain UDP, dev),
 `set_ticket(bytes)`, `stop()`, `state()`, `reject_reason()`, `local_slot()`, `net_stats()`,
 `game_info()`, social features (`social_connect`, `social_json`, `social_command`,

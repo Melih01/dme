@@ -232,6 +232,14 @@ impl Physics {
         self.world.cast_ray(&ray, max_dist, true, filter).map(|(_, toi)| toi)
     }
 
+    /// Casts a ray along `dir` (a unit vector) against fixed bodies only and returns the distance
+    /// to the first hit. For queries where moving bodies are handled separately, such as
+    /// hitscan bullets tested against level geometry first and player hit spheres afterwards.
+    pub fn ray_static(&self, origin: Vector, dir: Vector, max_dist: f32) -> Option<f32> {
+        let ray = Ray::new(origin, dir);
+        self.world.cast_ray(&ray, max_dist, true, QueryFilter::only_fixed()).map(|(_, toi)| toi)
+    }
+
     pub fn save(&self) -> PhysicsSnapshot {
         let w = &self.world;
         PhysicsSnapshot {

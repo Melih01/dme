@@ -16,7 +16,7 @@
 //! and defines the `#[gdextension]` entry point; GDScript then drives a `MyGameClient` node.
 
 use sim_platform::lobby::{LobbyClient, LobbyStatus};
-use sim_platform::social::{SocialClient, SocialStatus};
+use sim_platform::social::SocialClient;
 use sim_core::{Game, SessionConfig, Sim};
 use sim_math::{Quat, Vec3};
 use sim_net::{ClientConfig, ClientState, NetClient, UdpTransport};
@@ -37,6 +37,12 @@ pub trait GodotBinding: 'static {
     /// Converts input from Godot into the game's input type: axes are in [-1, 1], `buttons` is a
     /// game-defined bit mask.
     fn make_input(move_x: f32, move_z: f32, buttons: u32) -> <Self::Game as Game>::Input;
+
+    /// For games whose input carries a view direction (first person): `yaw` and `pitch` are in
+    /// radians and come from GDScript via `set_aim`. Default: the angles are ignored.
+    fn make_aimed_input(move_x: f32, move_z: f32, buttons: u32, _yaw: f32, _pitch: f32) -> <Self::Game as Game>::Input {
+        Self::make_input(move_x, move_z, buttons)
+    }
 
     /// Calls `emit(id, kind, position, rotation)` for every body to draw. `id` must stay stable
     /// for the same body across ticks (interpolation matches on it); `kind` is a small game-defined
@@ -178,6 +184,9 @@ fn extract<B: GodotBinding>(sim: &Sim<B::Game>) -> BTreeMap<u32, View> {
 pub struct ClientCore<B: GodotBinding> {
     mode: Mode<B::Game>,
     input: <B::Game as Game>::Input,
+    /// Raw values from `set_input` and `set_aim`; `input` is built from them.
+    raw_input: (f32, f32, u32),
+    aim: (f32, f32),
     clock_ms: f64,
     tick_ms: f64,
     /// The tick the views belong to and the moment that tick was observed.
@@ -205,20 +214,6 @@ pub fn friend_code_valid(code: &str) -> bool {
     sim_platform::accounts::parse_friend_code(code).is_some()
 }
 
-/// Escaped string for JSON text.
-fn json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 impl<B: GodotBinding> Default for ClientCore<B> {
     fn default() -> Self {
         Self::new()
@@ -230,6 +225,8 @@ impl<B: GodotBinding> ClientCore<B> {
         ClientCore {
             mode: Mode::Idle,
             input: Default::default(),
+            raw_input: (0.0, 0.0, 0),
+            aim: (0.0, 0.0),
             clock_ms: 0.0,
             tick_ms: 1000.0 / <B::Game as Game>::TICK_HZ as f64,
             view_tick: u32::MAX,
@@ -448,131 +445,32 @@ impl<B: GodotBinding> ClientCore<B> {
         self.social = None;
     }
 
-    /// JSON summary of the social state:
-    /// `{"state": 0 none | 1 connecting | 2 ready | 3 rejected, "id", "code", "name",
-    ///   "result": [seq, code, "description"], "pending", "room": null | {"id", "name", "owner",
-    ///   "max", "public", "playing", "members": [{"id", "name"}]}, "friends": [{"id", "name",
-    ///   "status", "room"}], "incoming": [...], "outgoing": [...],
-    ///   "rooms": [{"id", "name", "owner_name", "members", "max"}], "invites": [{"id", "name"}],
-    ///   "invited": [id], "match": match id | 0}`.
-    /// Ids are written as strings because they are large numbers.
+    /// JSON summary of the social state; `{"state":0}` without a social connection, otherwise
+    /// `SocialClient::json`.
     pub fn social_json(&self) -> String {
-        let Some(c) = &self.social else { return "{\"state\":0}".into() };
-        let state = match c.status() {
-            SocialStatus::Connecting => 1,
-            SocialStatus::Ready => 2,
-            SocialStatus::Rejected(_) => 3,
-        };
-        let mut o = String::with_capacity(1024);
-        o.push_str(&format!("{{\"state\":{state},\"id\":\"{}\",\"code\":", c.id));
-        json_str(&mut o, &c.friend_code());
-        o.push_str(",\"name\":");
-        json_str(&mut o, &c.name);
-        o.push_str(&format!(",\"result\":[{},{},", c.result.0, c.result.1));
-        json_str(&mut o, sim_platform::social::describe_result(c.result.1));
-        o.push_str(&format!("],\"pending\":{},\"room\":", c.pending()));
-        match &c.room {
-            None => o.push_str("null"),
-            Some(r) => {
-                o.push_str(&format!("{{\"id\":{},\"name\":", r.id));
-                json_str(&mut o, &r.name);
-                o.push_str(&format!(
-                    ",\"owner\":\"{}\",\"max\":{},\"public\":{},\"playing\":{},\"members\":[",
-                    r.owner, r.max, r.public, r.playing
-                ));
-                for (i, m) in r.members.iter().enumerate() {
-                    if i > 0 {
-                        o.push(',');
-                    }
-                    o.push_str(&format!("{{\"id\":\"{}\",\"name\":", m.id));
-                    json_str(&mut o, &m.name);
-                    o.push('}');
-                }
-                o.push_str("]}");
-            }
-        }
-        // "search": the last player search; `status` is the relationship (0 none, 1 friend, 2 request sent, 3 request received).
-        for (key, list) in [("friends", &c.friends), ("incoming", &c.incoming), ("outgoing", &c.outgoing), ("search", &c.search)] {
-            o.push_str(&format!(",\"{key}\":["));
-            for (i, f) in list.iter().enumerate() {
-                if i > 0 {
-                    o.push(',');
-                }
-                o.push_str(&format!("{{\"id\":\"{}\",\"status\":{},\"room\":{},\"name\":", f.id, f.status, f.room));
-                json_str(&mut o, &f.name);
-                o.push('}');
-            }
-            o.push(']');
-        }
-        o.push_str(",\"rooms\":[");
-        for (i, r) in c.rooms.iter().enumerate() {
-            if i > 0 {
-                o.push(',');
-            }
-            o.push_str(&format!("{{\"id\":{},\"members\":{},\"max\":{},\"name\":", r.id, r.members, r.max));
-            json_str(&mut o, &r.name);
-            o.push_str(",\"owner_name\":");
-            json_str(&mut o, &r.owner_name);
-            o.push('}');
-        }
-        o.push_str("],\"invites\":[");
-        for (i, f) in c.invites.iter().enumerate() {
-            if i > 0 {
-                o.push(',');
-            }
-            o.push_str(&format!("{{\"id\":\"{}\",\"name\":", f.id));
-            json_str(&mut o, &f.name);
-            o.push('}');
-        }
-        o.push_str("],\"invited\":[");
-        for (i, id) in c.invited.iter().enumerate() {
-            if i > 0 {
-                o.push(',');
-            }
-            o.push_str(&format!("\"{id}\""));
-        }
-        o.push_str(&format!("],\"match\":{}}}", c.assignment.map_or(0, |a| a.match_id)));
-        o
+        self.social.as_ref().map_or_else(|| "{\"state\":0}".into(), |c| c.json())
     }
 
-    /// Sends a social command; returns its sequence number (the result arrives in
-    /// `social_json().result`) or -1 for an invalid request. Operations: `name <name>`,
-    /// `add <player name>`, `add_code <friend code>` (via QR), `add_id <id>`, `search <query>`,
-    /// `accept <id>`, `remove <id>`, `create <max>|<1 public, 0 private>|<name>`, `join <room>`,
-    /// `leave`, `start`, `invite <id>`, `invite_accept <id>`, `invite_decline <id>`.
+    /// Sends a social command (see `SocialClient::text_command`); returns its sequence number or
+    /// -1 for an invalid request or without a social connection.
     pub fn social_command(&mut self, op: &str, arg: &str) -> i64 {
-        let Some(c) = &mut self.social else { return -1 };
-        let id = || arg.trim().parse::<u64>().ok();
-        let seq = match op {
-            "name" => Some(c.set_name(arg)),
-            "add" => c.add_friend_by_name(arg),
-            "add_code" => c.add_friend(arg),
-            "add_id" => id().map(|id| c.add_friend_id(id)),
-            "search" => Some(c.search_players(arg)),
-            "accept" => id().map(|id| c.accept_friend(id)),
-            "remove" => id().map(|id| c.remove_friend(id)),
-            "create" => {
-                let mut parts = arg.splitn(3, '|');
-                let max = parts.next().and_then(|v| v.trim().parse::<u8>().ok());
-                let public = parts.next().map(|v| v.trim() != "0");
-                match (max, public) {
-                    (Some(max), Some(public)) => Some(c.create_room(parts.next().unwrap_or(""), max, public)),
-                    _ => None,
-                }
-            }
-            "join" => arg.trim().parse::<u32>().ok().map(|id| c.join_room(id)),
-            "leave" => Some(c.leave_room()),
-            "start" => Some(c.start_match()),
-            "invite" => id().map(|id| c.invite(id)),
-            "invite_accept" => id().map(|id| c.accept_invite(id)),
-            "invite_decline" => id().map(|id| c.decline_invite(id)),
-            _ => None,
-        };
-        seq.map_or(-1, |s| s as i64)
+        self.social.as_mut().map_or(-1, |c| c.text_command(op, arg))
     }
 
     pub fn set_input(&mut self, move_x: f32, move_z: f32, buttons: u32) {
-        self.input = B::make_input(move_x.clamp(-1.0, 1.0), move_z.clamp(-1.0, 1.0), buttons);
+        self.raw_input = (move_x.clamp(-1.0, 1.0), move_z.clamp(-1.0, 1.0), buttons);
+        self.rebuild_input();
+    }
+
+    /// View angles in radians, for games that implement `GodotBinding::make_aimed_input`.
+    pub fn set_aim(&mut self, yaw: f32, pitch: f32) {
+        self.aim = (yaw, pitch);
+        self.rebuild_input();
+    }
+
+    fn rebuild_input(&mut self) {
+        let (x, z, buttons) = self.raw_input;
+        self.input = B::make_aimed_input(x, z, buttons, self.aim.0, self.aim.1);
     }
 
     /// `FLOATS_PER_VIEW` floats per body: id, kind, x, y, z, qx, qy, qz, qw.
@@ -763,6 +661,7 @@ pub mod native_qr {
 /// `start_offline(players, seed)`, `connect_to_server(address) -> bool` (plain UDP),
 /// `connect_quic(address, certificate) -> bool`, `set_ticket(bytes) -> bool`,
 /// `connect_lobby(address, certificate, credential, kind) -> bool`, `stop()`, `set_input(move_x, move_z, buttons)`,
+/// `set_aim(yaw, pitch)`,
 /// `views() -> PackedFloat32Array`, `game_info() -> PackedFloat32Array`, `state() -> int`, `local_slot() -> int`,
 /// `net_stats() -> PackedFloat32Array`, `social_connect(address, certificate, secret) -> bool`,
 /// `social_close()`, `social_json() -> String`, `social_command(op, arg) -> int`,
@@ -838,6 +737,11 @@ macro_rules! client_class {
             #[func]
             fn set_input(&mut self, move_x: f32, move_z: f32, buttons: i32) {
                 self.core.set_input(move_x, move_z, buttons as u32);
+            }
+
+            #[func]
+            fn set_aim(&mut self, yaw: f32, pitch: f32) {
+                self.core.set_aim(yaw, pitch);
             }
 
             #[func]

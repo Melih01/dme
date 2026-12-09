@@ -441,6 +441,19 @@ impl<B: GodotBinding> ClientCore<B> {
         true
     }
 
+    /// Like `social_connect`, but a new account is created with this name. If the name is taken
+    /// or invalid, no account is created and the state becomes rejected (`REJECT_NAME_TAKEN` /
+    /// `REJECT_NAME_INVALID` in `social_json`); for an existing account the name is ignored.
+    pub fn social_sign_up(&mut self, address: &str, certificate: &[u8], secret: &[u8], name: &str) -> bool {
+        if !self.social_connect(address, certificate, secret) {
+            return false;
+        }
+        if let Some(client) = self.social.as_mut() {
+            client.set_signup_name(name);
+        }
+        true
+    }
+
     pub fn social_close(&mut self) {
         self.social = None;
     }
@@ -789,6 +802,17 @@ macro_rules! client_class {
                 secret: ::godot::prelude::PackedByteArray,
             ) -> bool {
                 self.core.social_connect(&address.to_string(), certificate.as_slice(), secret.as_slice())
+            }
+
+            #[func]
+            fn social_sign_up(
+                &mut self,
+                address: ::godot::prelude::GString,
+                certificate: ::godot::prelude::PackedByteArray,
+                secret: ::godot::prelude::PackedByteArray,
+                name: ::godot::prelude::GString,
+            ) -> bool {
+                self.core.social_sign_up(&address.to_string(), certificate.as_slice(), secret.as_slice(), &name.to_string())
             }
 
             #[func]

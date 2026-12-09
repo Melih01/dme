@@ -74,6 +74,7 @@ move_z, buttons, yaw, pitch)` and call `client.set_aim(yaw, pitch)` (radians) ne
 
 Other methods: `connect_quic(address, cert)`, `connect_to_server(address)` (plain UDP, dev),
 `set_ticket(bytes)`, `stop()`, `state()`, `reject_reason()`, `local_slot()`, `net_stats()`,
-`game_info()`, social features (`social_connect`, `social_json`, `social_command`,
+`game_info()`, social features (`social_connect`, `social_sign_up` (new account with a name),
+`social_json`, `social_command`,
 `friend_code_valid`) and QR helpers (`qr_matrix`, `qr_decode`, `native_qr_*`).
 See the `client_class!` and `ClientCore` docs in `crates/sim-godot/src/lib.rs` for details.

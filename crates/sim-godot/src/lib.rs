@@ -432,7 +432,8 @@ impl<B: GodotBinding> ClientCore<B> {
     /// `social_close` is called and is re-established automatically when it drops. `false` if the
     /// address or key is invalid.
     pub fn social_connect(&mut self, address: &str, certificate: &[u8], secret: &[u8]) -> bool {
-        let Ok(addr) = address.parse::<std::net::SocketAddr>() else { return false };
+        // Host names (e.g. `play.example.com:7777`) are resolved like in `connect_lobby`.
+        let Some(addr) = resolve(address) else { return false };
         let Ok(secret) = <[u8; 32]>::try_from(secret) else { return false };
         let Ok(client) = SocialClient::quic(addr, certificate, secret, true) else { return false };
         self.social = Some(Box::new(client));

@@ -122,6 +122,8 @@ pub struct Matchmaker<G: Game> {
     min_players: u8,
     fill_wait_secs: u64,
     assignments: BTreeMap<PlayerId, Assignment>,
+    /// Latest clock seen (unix seconds); tickets handed out again are re-signed from it.
+    now_unix: u64,
     running: Vec<(u64, MatchHandle)>,
     next_match_id: u64,
     /// If set, matches are opened over encrypted QUIC with this identity; otherwise plain UDP (tests only).
@@ -147,6 +149,7 @@ where
             min_players: config.players_per_match,
             fill_wait_secs: 0,
             assignments: BTreeMap::new(),
+            now_unix: 0,
             running: Vec::new(),
             next_match_id: 1,
             identity: None,
@@ -236,6 +239,7 @@ where
 
     /// Opens matches from full pools. Returns the number of matches opened.
     pub fn update(&mut self, now_unix: u64) -> std::io::Result<usize> {
+        self.set_time(now_unix);
         let max = self.config.players_per_match as usize;
         let min = self.min_players as usize;
         let mut opened = 0;
@@ -270,6 +274,7 @@ where
     /// Immediately opens a match with the given players (slots in this order) and issues each a ticket;
     /// ignores the queue. Used by rooms. Returns the match ID.
     pub fn open_match(&mut self, players: &[PlayerId], now_unix: u64) -> std::io::Result<u64> {
+        self.set_time(now_unix);
         if players.is_empty() || players.len() > u8::MAX as usize {
             return Err(std::io::Error::other("a match requires 1-255 players"));
         }
@@ -303,9 +308,24 @@ where
         self.assignments.contains_key(&player) || self.queues.values().any(|q| q.contains(&player))
     }
 
-    /// The match the player is assigned to (if any). A reconnecting player gets the same ticket again.
+    /// Advances the clock used for tickets handed out again by [`Matchmaker::assignment`].
+    pub fn set_time(&mut self, now_unix: u64) {
+        self.now_unix = self.now_unix.max(now_unix);
+    }
+
+    /// The match the player is assigned to (if any). A reconnecting player gets the same match and
+    /// slot again, with a ticket re-signed from the latest clock (see [`Matchmaker::set_time`]), so
+    /// a player who returns after the original ticket expired can still rejoin.
     pub fn assignment(&self, player: PlayerId) -> Option<Assignment> {
-        self.assignments.get(&player).copied()
+        let mut a = *self.assignments.get(&player)?;
+        let ticket = JoinTicket {
+            match_id: a.match_id,
+            slot: a.slot,
+            player_id: player.0,
+            expires_unix: self.now_unix + self.config.ticket_lifetime_secs,
+        };
+        a.ticket = ticket.sign(&self.key);
+        Some(a)
     }
 
     /// Collects finished matches and lets their players queue again.

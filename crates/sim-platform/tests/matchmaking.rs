@@ -157,6 +157,29 @@ fn expired_ticket_is_rejected() {
 }
 
 #[test]
+fn returning_player_gets_a_fresh_ticket() {
+    let key = [7; 32];
+    let mut mm: Matchmaker<Arena> = Matchmaker::new(config(60), key, 3);
+    mm.enqueue(PlayerId(1), InputKind::Touch);
+    mm.enqueue(PlayerId(2), InputKind::Touch);
+    // The match opened an hour ago; the original tickets have long expired.
+    mm.update(unix_now() - 3600).unwrap();
+    let first = mm.assignment(PlayerId(1)).unwrap();
+    let auth = sim_net::Auth { key, match_id: first.match_id };
+    assert!(sim_net::JoinTicket::verify(&first.ticket, &auth, unix_now()).is_err());
+    // The player comes back now: same match and slot, with a ticket that is valid again.
+    mm.set_time(unix_now());
+    let again = mm.assignment(PlayerId(1)).unwrap();
+    assert_eq!((again.match_id, again.slot), (first.match_id, first.slot));
+    let ticket = sim_net::JoinTicket::verify(&again.ticket, &auth, unix_now()).expect("reissued ticket is valid");
+    assert_eq!((ticket.player_id, ticket.slot), (1, first.slot));
+    // The clock never goes back.
+    mm.set_time(0);
+    assert!(sim_net::JoinTicket::verify(&mm.assignment(PlayerId(1)).unwrap().ticket, &auth, unix_now()).is_ok());
+    mm.shutdown();
+}
+
+#[test]
 fn cancel_removes_from_queue() {
     let mut mm: Matchmaker<Arena> = Matchmaker::new(config(60), [1; 32], 3);
     assert!(mm.enqueue(PlayerId(1), InputKind::Touch));

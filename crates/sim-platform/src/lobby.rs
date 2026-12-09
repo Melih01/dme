@@ -245,6 +245,7 @@ where
     /// finished matches. `now_ms` is a monotonic clock; `now_unix` is used for ticket expiry.
     pub fn update(&mut self, now_ms: u64, now_unix: u64) -> std::io::Result<Vec<(u64, MatchReport)>> {
         self.now_unix = now_unix;
+        self.matchmaker.set_time(now_unix);
         for _ in 0..MAX_PACKETS_PER_UPDATE {
             let Some((from, data)) = self.transport.recv() else { break };
             self.handle(from, &data, now_ms);

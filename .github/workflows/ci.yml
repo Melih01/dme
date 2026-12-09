@@ -1,0 +1,89 @@
+# Determinism gate: the tests compare golden hashes against constants embedded in the source.
+# Passing tests on a target mean that target produces a bit-identical simulation to x86-64.
+# The ARM64 jobs (Linux and macOS) are the most important checks.
+#
+# Does not run on pushes that only change docs. Windows and macOS runner minutes are expensive, so
+# pushes run only the Linux jobs (x86-64 and ARM64); the Windows, macOS and iOS jobs are triggered
+# manually: "Run workflow" in the Actions tab, or `gh workflow run ci`.
+name: ci
+
+on:
+  push:
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["windows-latest","ubuntu-latest","ubuntu-24.04-arm","macos-latest"]' || '["ubuntu-latest","ubuntu-24.04-arm"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show
+      - name: Tests
+        run: cargo test --release
+
+  wasm:
+    name: test (wasm32-wasip1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: rustup target add wasm32-wasip1
+      - name: Tests
+        run: |
+          export CARGO_TARGET_WASM32_WASIP1_RUNNER="node --no-warnings $PWD/scripts/runwasi.mjs"
+          cargo test --release --target wasm32-wasip1 \
+            -p sim-math -p sim-frame -p sim-physics -p sim-core -p sim-rollback -p sim-net -p sim-testkit
+
+  mobile-check:
+    name: check (${{ matrix.target }})
+    strategy:
+      matrix:
+        target: [aarch64-linux-android, aarch64-apple-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      # Type check only: linking and running need the NDK / Xcode.
+      - run: >
+          cargo check --release --target ${{ matrix.target }}
+          -p sim-math -p sim-frame -p sim-physics -p sim-core -p sim-rollback -p sim-net -p sim-testkit
+
+  ios:
+    name: ios (tests on simulator)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-ios-sim
+      # The determinism tests run on the iOS simulator: test binaries are built for iOS and
+      # run inside a booted simulator.
+      - name: Boot simulator
+        run: |
+          UDID=$(xcrun simctl list devices available | grep -m1 -E 'iPhone' | grep -oE '[0-9A-F]{8}-[0-9A-F-]{27}')
+          echo "simulator: $UDID"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+      - name: Tests (iOS simulator)
+        run: |
+          export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn booted"
+          cargo test --release --target aarch64-apple-ios-sim \
+            -p sim-math -p sim-frame -p sim-physics -p sim-core -p sim-rollback -p sim-net -p sim-testkit
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --all-targets -- -D clippy::disallowed_methods

@@ -1,0 +1,15 @@
+[package]
+name = "sim-math"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+libm.workspace = true
+
+[dev-dependencies]
+xxhash-rust.workspace = true
+
+[lints]
+workspace = true

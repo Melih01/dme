@@ -1,0 +1,8 @@
+target/
+*.pdb
+.local/
+# Lobby server account records (created by tests and local runs)
+*accounts.db
+# macOS (AppleDouble files created on exFAT disks)
+._*
+.DS_Store

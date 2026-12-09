@@ -1,0 +1,19 @@
+[package]
+name = "sim-platform"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sim-core.workspace = true
+sim-net.workspace = true
+sim-math.workspace = true
+sim-quic.workspace = true
+blake3.workspace = true
+serde_json = "1"
+
+[dev-dependencies]
+sim-testkit.workspace = true
+sim-rollback.workspace = true
+
+[lints]
+workspace = true

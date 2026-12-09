@@ -1,0 +1,15 @@
+[package]
+name = "sim-rollback"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bytemuck.workspace = true
+sim-core.workspace = true
+
+[dev-dependencies]
+sim-testkit.workspace = true
+sim-math.workspace = true
+
+[lints]
+workspace = true

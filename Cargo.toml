@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sim-math",
+    "crates/sim-frame",
+    "crates/sim-physics",
+    "crates/sim-core",
+    "crates/sim-rollback",
+    "crates/sim-net",
+    "crates/sim-quic",
+    "crates/sim-platform",
+    "crates/sim-server",
+    "crates/sim-backend",
+    "crates/sim-godot",
+    "crates/sim-testkit",
+]
+# `sim-godot` is excluded from the default set because it needs the Godot API bindings to build.
+default-members = [
+    "crates/sim-math",
+    "crates/sim-frame",
+    "crates/sim-physics",
+    "crates/sim-core",
+    "crates/sim-rollback",
+    "crates/sim-net",
+    "crates/sim-quic",
+    "crates/sim-platform",
+    "crates/sim-server",
+    "crates/sim-backend",
+    "crates/sim-testkit",
+]
+
+[workspace.dependencies]
+bytemuck = { version = "1.25", features = ["derive", "min_const_generics"] }
+glam = { version = "0.33", default-features = false, features = ["std", "libm", "scalar-math", "bytemuck"] }
+libm = "0.2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+rapier3d = { version = "0.36.1", features = ["enhanced-determinism", "serde-serialize"] }
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+# "pure": no C compiler needed, so it builds for mobile targets without an extra toolchain.
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+
+sim-math = { path = "crates/sim-math" }
+sim-frame = { path = "crates/sim-frame" }
+sim-physics = { path = "crates/sim-physics" }
+sim-core = { path = "crates/sim-core" }
+sim-rollback = { path = "crates/sim-rollback" }
+sim-net = { path = "crates/sim-net" }
+sim-quic = { path = "crates/sim-quic" }
+sim-platform = { path = "crates/sim-platform" }
+sim-testkit = { path = "crates/sim-testkit" }
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+
+# Same optimization level on every target: the dev profile is optimized too, so the
+# determinism tests exercise the same code in debug and release builds.
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 1

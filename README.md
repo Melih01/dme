@@ -1,0 +1,219 @@
+# DME: Deterministic Multiplayer Engine
+
+A server-authoritative, deterministic rollback netcode engine for real-time multiplayer games
+on PC, Android and iOS, written in Rust.
+
+You write your game rules once as a pure function of `(world, inputs)`. The engine runs the same
+simulation bit-for-bit on the server and on every client, predicts locally, rolls back and
+re-simulates when the server's confirmed inputs differ, and keeps clients in sync over
+encrypted QUIC (or plain UDP for development).
+
+## Features
+
+- **Deterministic simulation**: cross-platform bit-identical float math (`libm`-based), POD ECS
+  where a snapshot is a memory copy, deterministic Rapier 3D physics. Verified on x86-64, x86,
+  ARM64 (Linux, macOS, Android), wasm32 and the iOS simulator by golden-hash tests.
+- **Rollback netcode**: server-authoritative sessions, client-side prediction, rollback and
+  re-simulation, input sanitization, desync detection, replays.
+- **Networking**: bit-packed protocol, encrypted QUIC transport (TLS 1.3, connection migration),
+  signed join tickets, rate limiting, a network simulator for tests.
+- **Platform services**: matchmaking lobby, guest accounts, friends, parties/rooms, and an
+  optional PostgreSQL backend (accounts, profiles, match history, leaderboards, Elo).
+- **Godot 4 integration**: one macro turns your game into a Godot `Node` class with
+  interpolation and misprediction smoothing.
+
+## Crates
+
+| Crate | Purpose |
+|---|---|
+| `sim-math` | Deterministic float functions (`sim_math::scalar`), vectors, PCG32 RNG |
+| `sim-frame` | Plain-old-data ECS; snapshot = memory copy |
+| `sim-physics` | Rapier 3D wrapper: step, save/restore, hash, serialization, level files |
+| `sim-core` | The `Game` trait, fixed-tick loop, state hash |
+| `sim-rollback` | Server and client sessions, prediction, rollback, replays |
+| `sim-net` | Protocol, UDP transport, server/client drivers, join tickets, metrics |
+| `sim-quic` | Encrypted QUIC transport |
+| `sim-platform` | Identity, matchmaking lobby, social features (friends, rooms) |
+| `sim-server` | Ready-made headless server, bot and load-test entry points for any `Game` |
+| `sim-backend` | Optional PostgreSQL backend service (`dme-api`) |
+| `sim-godot` | Godot 4 bridge (`GodotBinding` trait and `client_class!` macro) |
+| `sim-testkit` | Internal test fixture (not published) |
+
+## Installation
+
+The crates are not on crates.io yet; depend on them via git:
+
+```toml
+[dependencies]
+sim-core   = { git = "https://github.com/Melih01/dme" }
+sim-server = { git = "https://github.com/Melih01/dme" }   # dedicated server / bots
+sim-godot  = { git = "https://github.com/Melih01/dme" }   # Godot client
+bytemuck   = { version = "1", features = ["derive"] }
+```
+
+`sim-core` re-exports `sim_core::math`, `sim_core::frame` and `sim_core::physics`, so you
+usually do not need to depend on those crates directly.
+
+Rust 1.100 or newer is required (`rust-toolchain.toml`).
+
+## Usage
+
+### 1. Write your game
+
+A game is a type implementing `sim_core::Game`. All state lives in the `World` (ECS + physics);
+inputs are small `Pod` structs.
+
+```rust
+use bytemuck::{Pod, Zeroable};
+use sim_core::frame::LayoutBuilder;
+use sim_core::physics::rapier::{ColliderBuilder, RigidBodyBuilder, Vector};
+use sim_core::physics::BodyRef;
+use sim_core::{Game, SessionConfig, World};
+
+/// One player's input for one tick.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Input {
+    pub move_x: i8,
+    pub move_z: i8,
+    pub buttons: u8,
+    pub _pad: u8,
+}
+
+/// A component. Components must be `Pod`: no pointers, `Vec` or `String`.
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Player {
+    pub slot: u32,
+    pub body: BodyRef,
+}
+
+pub struct MyGame;
+
+impl Game for MyGame {
+    type Input = Input;
+    const NAME: &'static str = "mygame";
+
+    fn register(layout: &mut LayoutBuilder) {
+        layout.component::<Player>("Player");
+    }
+
+    fn init(world: &mut World, config: &SessionConfig) {
+        world.physics.insert(RigidBodyBuilder::fixed(), ColliderBuilder::cuboid(20.0, 0.5, 20.0));
+        for slot in 0..config.players as u32 {
+            let e = world.frame.spawn().expect("entity limit reached");
+            let body = world.physics.insert(
+                RigidBodyBuilder::dynamic().translation(Vector::new(slot as f32 * 2.0, 2.0, 0.0)),
+                ColliderBuilder::ball(0.5),
+            );
+            world.frame.insert(e, Player { slot, body });
+        }
+    }
+
+    fn pre_physics(world: &mut World, inputs: &[Input]) {
+        let players: Vec<Player> = world.frame.iter::<Player>().map(|(_, p)| *p).collect();
+        for p in players {
+            let input = inputs[p.slot as usize];
+            if let Some(body) = world.physics.body_mut(p.body) {
+                let force = Vector::new(input.move_x as f32, 0.0, input.move_z as f32) * 0.01;
+                body.apply_impulse(force, true);
+            }
+        }
+    }
+}
+```
+
+Optional `Game` items: `TICK_HZ` (default 60), `MAX_ENTITIES`, `CONTENT` (embedded level data),
+`RULES` (bump when rules change), `post_physics`, `sanitize_input`, `outcome` (match result).
+
+### 2. Run it
+
+Offline / in tests, step the simulation directly:
+
+```rust
+use sim_core::{SessionConfig, Sim};
+
+let mut sim = Sim::<MyGame>::new(SessionConfig { seed: 1, players: 2 });
+sim.step(&[Input::default(), Input::default()]);
+println!("tick {} hash {:032x}", sim.tick(), sim.hash());
+```
+
+Dedicated server: the binary is one line. Its command-line flags (`--port`, `--players`,
+`--quic`, `--identity`, `--lobby`, ...) are documented in the `sim_server::host` module.
+
+```rust
+// src/bin/mygame-server.rs
+fn main() -> std::io::Result<()> {
+    sim_server::host::main::<mygame::MyGame>()
+}
+```
+
+```sh
+cargo run --release --bin mygame-server -- --port 7777 --players 2 --quic --identity srv
+```
+
+Headless bots for testing (`sim_server::bot`) and load testing (`sim_server::loadtest`) work the
+same way; they take a `fn(seed, slot, tick) -> Input` that scripts the bot's input.
+
+### 3. Connect from Godot 4
+
+Create a `cdylib` crate that depends on `godot` and `sim-godot`, describe how to read input and
+what to draw, and generate the Godot class:
+
+```rust
+use godot::prelude::*;
+use sim_core::math::{Quat, Vec3};
+use sim_core::Sim;
+
+struct MyGameBinding;
+
+impl sim_godot::GodotBinding for MyGameBinding {
+    type Game = mygame::MyGame;
+
+    fn make_input(move_x: f32, move_z: f32, buttons: u32) -> mygame::Input {
+        mygame::Input { move_x: (move_x * 127.0) as i8, move_z: (move_z * 127.0) as i8, buttons: buttons as u8, _pad: 0 }
+    }
+
+    fn collect_views(sim: &Sim<mygame::MyGame>, emit: &mut dyn FnMut(u32, u32, Vec3, Quat)) {
+        // emit(stable_id, kind, position, rotation) for every body to draw
+    }
+}
+
+sim_godot::client_class!(MyGameClient, MyGameBinding);
+
+struct Extension;
+#[gdextension]
+unsafe impl ExtensionLibrary for Extension {}
+```
+
+In GDScript, add a `MyGameClient` node, call `start_offline(players, seed)` or
+`connect_quic(address, certificate)` / `connect_lobby(...)`, feed input every frame with
+`set_input(x, z, buttons)` and read interpolated transforms from `views()`
+(9 floats per body: id, kind, position xyz, rotation xyzw).
+
+Static level geometry can be authored in Godot and exported with
+[`tools/godot/export_colliders.gd`](tools/godot/export_colliders.gd); load it with
+`sim_core::physics::level::Level::parse` and pass it via `Game::CONTENT`.
+
+## Rules for simulation code
+
+Determinism breaks silently, so the simulation (everything reachable from `Game` methods) must:
+
+- Use `sim_math::scalar` instead of `f32::sin`, `powf`, `mul_add`, etc. Clippy denies the `std`
+  versions in this workspace (see `clippy.toml`); copy that file into your game crate and
+  enable `clippy::disallowed_methods = "deny"` there too.
+- Keep components and resources `bytemuck::Pod` (no pointers, `Vec`, `String`).
+- Never iterate a `HashMap`, read the clock, use outside randomness (only `Frame::rng`) or do I/O.
+- Bump `Game::RULES` whenever a rule change alters simulation results, so old clients cannot join
+  new matches.
+
+## Development
+
+```sh
+cargo test --release                       # all tests
+bash scripts/test-all-targets.sh           # x86-64, x86 and wasm32 targets
+bash scripts/test-android-device.sh        # on a USB-connected Android device
+cargo clippy --all-targets -- -D clippy::disallowed_methods
+```
+
+`sim-godot` is not a default workspace member; build it with `cargo build -p sim-godot`.

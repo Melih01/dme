@@ -1,0 +1,23 @@
+[package]
+name = "sim-godot"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# API level 4.5: loads in this and later Godot versions.
+godot = { version = "0.5", features = ["api-4-5"] }
+sim-core.workspace = true
+sim-net.workspace = true
+sim-quic.workspace = true
+sim-math.workspace = true
+sim-platform.workspace = true
+# Friend-code QR: generation and decoding from camera frames (pure Rust, no image library).
+qrcode = { version = "0.14", default-features = false }
+rqrr = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+bytemuck.workspace = true
+sim-frame.workspace = true
+
+[lints]
+workspace = true

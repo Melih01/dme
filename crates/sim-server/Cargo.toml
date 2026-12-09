@@ -1,0 +1,14 @@
+[package]
+name = "sim-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sim-core.workspace = true
+sim-net.workspace = true
+sim-rollback.workspace = true
+sim-quic.workspace = true
+sim-platform.workspace = true
+
+[lints]
+workspace = true

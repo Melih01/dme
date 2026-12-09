@@ -1,0 +1,18 @@
+[package]
+name = "sim-testkit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+bytemuck.workspace = true
+sim-math.workspace = true
+sim-frame.workspace = true
+sim-physics.workspace = true
+sim-core.workspace = true
+
+[dev-dependencies]
+xxhash-rust.workspace = true
+
+[lints]
+workspace = true

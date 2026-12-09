@@ -1,0 +1,21 @@
+# Float functions that call into the platform's libm are forbidden in simulation code.
+# Use the equivalents under sim_math::scalar instead.
+disallowed-methods = [
+    { path = "f32::sin", reason = "use sim_math::scalar::sin" },
+    { path = "f32::cos", reason = "use sim_math::scalar::cos" },
+    { path = "f32::tan", reason = "use sim_math::scalar::tan" },
+    { path = "f32::asin", reason = "use sim_math::scalar::asin" },
+    { path = "f32::acos", reason = "use sim_math::scalar::acos" },
+    { path = "f32::atan", reason = "use sim_math::scalar::atan" },
+    { path = "f32::atan2", reason = "use sim_math::scalar::atan2" },
+    { path = "f32::sin_cos", reason = "use sim_math::scalar::sin_cos" },
+    { path = "f32::exp", reason = "use sim_math::scalar::exp" },
+    { path = "f32::ln", reason = "use sim_math::scalar::ln" },
+    { path = "f32::log2", reason = "use sim_math::scalar::log2" },
+    { path = "f32::powf", reason = "use sim_math::scalar::powf" },
+    { path = "f32::powi", reason = "use sim_math::scalar::powf" },
+    { path = "f32::mul_add", reason = "FMA gives different results across platforms" },
+    { path = "f32::hypot", reason = "use sim_math::scalar::hypot" },
+    { path = "f32::cbrt", reason = "use sim_math::scalar::cbrt" },
+    { path = "f32::tanh", reason = "use sim_math::scalar::tanh" },
+]

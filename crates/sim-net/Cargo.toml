@@ -1,0 +1,19 @@
+[package]
+name = "sim-net"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bytemuck.workspace = true
+lz4_flex.workspace = true
+blake3.workspace = true
+sim-core.workspace = true
+sim-math.workspace = true
+sim-rollback.workspace = true
+
+[dev-dependencies]
+sim-testkit.workspace = true
+sim-physics.workspace = true
+
+[lints]
+workspace = true

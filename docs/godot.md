@@ -72,6 +72,13 @@ func _process(_delta: float) -> void:
 First-person games also send view angles: implement `GodotBinding::make_aimed_input(move_x,
 move_z, buttons, yaw, pitch)` and call `client.set_aim(yaw, pitch)` (radians) next to `set_input`.
 
+Games driven by discrete commands instead of held axes (strategy games: select, move, build)
+implement `GodotBinding::make_command(prev, args)` and call `client.send_command(args)` with a
+`PackedInt32Array`. Commands are queued (up to 64) and one is handed to each tick, so none is lost
+between ticks. `client.query(args)` asks the simulation a read-only, game-defined question
+(`GodotBinding::query`), and `client.dev_command(args)` changes the offline simulation directly
+(`GodotBinding::dev_command`; ignored in networked matches).
+
 Other methods: `connect_quic(address, cert)`, `connect_to_server(address)` (plain UDP, dev),
 `set_ticket(bytes)`, `stop()`, `state()`, `reject_reason()`, `local_slot()`, `net_stats()`,
 `game_info()`, social features (`social_connect`, `social_sign_up` (new account with a name),

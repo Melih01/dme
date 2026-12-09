@@ -54,6 +54,27 @@ pub trait GodotBinding: 'static {
     fn info(_sim: &Sim<Self::Game>) -> Vec<f32> {
         Vec::new()
     }
+
+    /// Converts a discrete command (e.g. "move the selected units here" in a strategy game) into
+    /// an input. `prev` is the last input in the command queue; the game derives the new one from
+    /// it (a sequence number, for example). Commands are queued and at most one is consumed per
+    /// tick; while the queue is empty the last input is held. Default: the game takes no commands.
+    fn make_command(_prev: &<Self::Game as Game>::Input, _args: &[i32]) -> Option<<Self::Game as Game>::Input> {
+        None
+    }
+
+    /// A game-specific question the presentation asks the simulation (e.g. "can a building go on
+    /// this cell?"). Read-only; the meaning of the result is up to the game. Default: empty.
+    fn query(_sim: &Sim<Self::Game>, _args: &[i32]) -> Vec<f32> {
+        Vec::new()
+    }
+
+    /// Offline mode only: a developer command that changes the simulation directly (e.g. hand a
+    /// slot to the AI or fast-forward the match, for screenshots and experiments). Never called in
+    /// a networked match, where only inputs may change the world. Default: does nothing.
+    fn dev_command(_sim: &mut Sim<Self::Game>, _args: &[i32]) -> bool {
+        false
+    }
 }
 
 /// The view of a drawable body at one tick.
@@ -166,7 +187,7 @@ macro_rules! with_client {
 enum Mode<G: Game> {
     Idle,
     /// Offline, in-process simulation (for developing scenes and rendering).
-    Offline { sim: Sim<G>, accumulator_ms: f64 },
+    Offline { sim: Box<Sim<G>>, accumulator_ms: f64 },
     /// In the matchmaking lobby: once assigned, connects to the match with the same certificate.
     Lobby { client: Box<LobbyClient<QuicClient>>, certificate: Vec<u8> },
     Online(Box<Net<G>>),
@@ -187,6 +208,8 @@ pub struct ClientCore<B: GodotBinding> {
     /// Raw values from `set_input` and `set_aim`; `input` is built from them.
     raw_input: (f32, f32, u32),
     aim: (f32, f32),
+    /// Command inputs handed to ticks one at a time (`GodotBinding::make_command`).
+    commands: std::collections::VecDeque<<B::Game as Game>::Input>,
     clock_ms: f64,
     tick_ms: f64,
     /// The tick the views belong to and the moment that tick was observed.
@@ -227,6 +250,7 @@ impl<B: GodotBinding> ClientCore<B> {
             input: Default::default(),
             raw_input: (0.0, 0.0, 0),
             aim: (0.0, 0.0),
+            commands: std::collections::VecDeque::new(),
             clock_ms: 0.0,
             tick_ms: 1000.0 / <B::Game as Game>::TICK_HZ as f64,
             view_tick: u32::MAX,
@@ -306,7 +330,15 @@ impl<B: GodotBinding> ClientCore<B> {
                 }
             }
         }
-        let input = self.input;
+        // Each tick takes the next input: a queued command if there is one, else the last input.
+        let commands = &mut self.commands;
+        let current = &mut self.input;
+        let mut next_input = move || {
+            if let Some(i) = commands.pop_front() {
+                *current = i;
+            }
+            *current
+        };
         // If a rollback happened: (tick, corrected views for that tick).
         let mut corrected: Option<(u32, BTreeMap<u32, View>)> = None;
         let scratch = &mut self.scratch;
@@ -317,7 +349,7 @@ impl<B: GodotBinding> ClientCore<B> {
                 // Don't try to catch up on accumulated time after a long pause.
                 let mut budget = 8;
                 while *accumulator_ms >= self.tick_ms && budget > 0 {
-                    let inputs = vec![input; sim.config().players as usize];
+                    let inputs = vec![next_input(); sim.config().players as usize];
                     sim.step(&inputs);
                     *accumulator_ms -= self.tick_ms;
                     budget -= 1;
@@ -330,7 +362,7 @@ impl<B: GodotBinding> ClientCore<B> {
             Mode::Online(net) => {
                 let now = self.clock_ms as u64;
                 with_client!(net.as_mut(), client => {
-                    client.update(now, &mut |_tick| input);
+                    client.update(now, &mut |_tick| next_input());
                     if let Some(session) = client.session_mut() {
                         // The session may be replaced on reconnect; the setting is refreshed every frame.
                         session.set_capture_corrections(true);
@@ -374,7 +406,7 @@ impl<B: GodotBinding> ClientCore<B> {
 
     pub fn start_offline(&mut self, players: i32, seed: i64) {
         let config = SessionConfig { seed: seed as u64, players: players.clamp(1, 16) as u8 };
-        self.mode = Mode::Offline { sim: Sim::new(config), accumulator_ms: 0.0 };
+        self.mode = Mode::Offline { sim: Box::new(Sim::new(config)), accumulator_ms: 0.0 };
         self.reset_views();
     }
 
@@ -487,6 +519,40 @@ impl<B: GodotBinding> ClientCore<B> {
         self.input = B::make_aimed_input(x, z, buttons, self.aim.0, self.aim.1);
     }
 
+    /// Queues a command; `false` if the game does not know it. The queue holds up to 64 commands.
+    pub fn send_command(&mut self, args: &[i32]) -> bool {
+        if self.commands.len() >= 64 {
+            return false;
+        }
+        let prev = self.commands.back().copied().unwrap_or(self.input);
+        match B::make_command(&prev, args) {
+            Some(i) => {
+                self.commands.push_back(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The game's `GodotBinding::query` answer; empty if no simulation is running.
+    pub fn query(&self, args: &[i32]) -> Vec<f32> {
+        match &self.mode {
+            Mode::Offline { sim, .. } => B::query(sim, args),
+            Mode::Online(net) => {
+                with_client!(net.as_ref(), c => c.session().map(|s| B::query(s.sim(), args))).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Developer command in offline mode (`GodotBinding::dev_command`); `false` in other modes.
+    pub fn dev_command(&mut self, args: &[i32]) -> bool {
+        match &mut self.mode {
+            Mode::Offline { sim, .. } => B::dev_command(sim, args),
+            _ => false,
+        }
+    }
+
     /// `FLOATS_PER_VIEW` floats per body: id, kind, x, y, z, qx, qy, qz, qw.
     pub fn views(&self) -> Vec<f32> {
         let alpha = ((self.clock_ms - self.view_time_ms) / self.tick_ms).clamp(0.0, 1.0) as f32;
@@ -579,6 +645,7 @@ impl<B: GodotBinding> ClientCore<B> {
     }
 
     fn reset_views(&mut self) {
+        self.commands.clear();
         self.smoother.clear();
         self.scratch = None;
         self.prev.clear();
@@ -675,7 +742,8 @@ pub mod native_qr {
 /// `start_offline(players, seed)`, `connect_to_server(address) -> bool` (plain UDP),
 /// `connect_quic(address, certificate) -> bool`, `set_ticket(bytes) -> bool`,
 /// `connect_lobby(address, certificate, credential, kind) -> bool`, `stop()`, `set_input(move_x, move_z, buttons)`,
-/// `set_aim(yaw, pitch)`,
+/// `set_aim(yaw, pitch)`, `send_command(args) -> bool`, `query(args) -> PackedFloat32Array`,
+/// `dev_command(args) -> bool`,
 /// `views() -> PackedFloat32Array`, `game_info() -> PackedFloat32Array`, `state() -> int`, `local_slot() -> int`,
 /// `net_stats() -> PackedFloat32Array`, `social_connect(address, certificate, secret) -> bool`,
 /// `social_close()`, `social_json() -> String`, `social_command(op, arg) -> int`,
@@ -756,6 +824,21 @@ macro_rules! client_class {
             #[func]
             fn set_aim(&mut self, yaw: f32, pitch: f32) {
                 self.core.set_aim(yaw, pitch);
+            }
+
+            #[func]
+            fn send_command(&mut self, args: ::godot::prelude::PackedInt32Array) -> bool {
+                self.core.send_command(args.as_slice())
+            }
+
+            #[func]
+            fn query(&self, args: ::godot::prelude::PackedInt32Array) -> ::godot::prelude::PackedFloat32Array {
+                ::godot::prelude::PackedFloat32Array::from(self.core.query(args.as_slice()).as_slice())
+            }
+
+            #[func]
+            fn dev_command(&mut self, args: ::godot::prelude::PackedInt32Array) -> bool {
+                self.core.dev_command(args.as_slice())
             }
 
             #[func]

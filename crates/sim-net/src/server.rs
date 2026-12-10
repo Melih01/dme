@@ -4,7 +4,7 @@
 use crate::proto::{
     frames_per_packet, ClientMsg, ServerMsg, Welcome, CHUNK_SIZE, REJECT_AUTH, REJECT_CONTENT, REJECT_FULL,
 };
-use crate::auth::{Auth, JoinTicket, TicketBytes};
+use crate::auth::{Auth, JoinTicket, TicketBytes, TicketError};
 use crate::limit::{AddrLimiter, Bucket, RateLimit};
 use crate::transport::Transport;
 use crate::auth::MatchResult;
@@ -243,8 +243,21 @@ impl<G: Game, T: Transport> NetServer<G, T> {
     }
 
     /// Ticketed join: the slot comes from the ticket; a player returning with the same ticket gets their slot back.
+    ///
+    /// Expiry only limits the first join. A player who already holds the slot may come back with
+    /// the same ticket after it expired (a client reconnects with the ticket it started with, e.g.
+    /// after a network drop late in a long match); the signature, match and player still have to match.
     fn on_hello_with_ticket(&mut self, from: T::Addr, ticket: Option<TicketBytes>, auth: Auth, now_ms: u64) {
-        let verified = ticket.and_then(|t| JoinTicket::verify(&t, &auth, self.wall_clock_unix).ok());
+        let verified = ticket.and_then(|t| match JoinTicket::verify(&t, &auth, self.wall_clock_unix) {
+            Ok(ticket) => Some(ticket),
+            Err(TicketError::Expired) => JoinTicket::verify(&t, &auth, 0).ok().filter(|ticket| {
+                self.peers
+                    .get(ticket.slot as usize)
+                    .and_then(|p| p.as_ref())
+                    .is_some_and(|p| p.player_id == ticket.player_id)
+            }),
+            Err(_) => None,
+        });
         let Some(ticket) = verified.filter(|t| (t.slot as usize) < self.peers.len()) else {
             self.stats.auth_rejected += 1;
             self.send(from, &ServerMsg::Reject { reason: REJECT_AUTH });

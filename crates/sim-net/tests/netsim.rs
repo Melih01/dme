@@ -441,3 +441,55 @@ fn match_result_comes_from_server_simulation() {
     let sig = result.signature(&key);
     assert!(result.verify(&key, &sig));
 }
+
+/// A ticket's expiry only limits the first join: a player whose connection drops late in a long
+/// match comes back (from a new address) with the ticket it started with, which has expired by
+/// then. A stranger's expired ticket for an empty slot is still refused.
+#[test]
+fn returning_player_rejoins_with_an_expired_ticket() {
+    use sim_net::proto::REJECT_AUTH;
+    use sim_net::{Auth, JoinTicket};
+    let key = [5u8; 32];
+    let auth = Auth { key, match_id: 3 };
+    let ticket = |slot: u8, player: u64| JoinTicket { match_id: 3, slot, player_id: player, expires_unix: 1_000 }.sign(&key);
+    let net = MemoryNet::new(11);
+    let server_ep = net.endpoint(LinkConditions::PERFECT);
+    let addr = server_ep.id();
+    let mut server = Server::new(server_ep, ServerConfig { auth: Some(auth), ..server_config(3) });
+    server.set_wall_clock(900);
+    let connect = |slot: u8, player: u64| -> Client {
+        let config = ClientConfig { ticket: Some(ticket(slot, player)), ..ClientConfig::default() };
+        NetClient::new(net.endpoint(LinkConditions::PERFECT), addr, config)
+    };
+    let mut clients = vec![connect(0, 10), connect(1, 11)];
+    let mut now = 0;
+    let mut step = |server: &mut Server, clients: &mut Vec<Client>, ms: u64| {
+        for _ in 0..ms {
+            now += 1;
+            net.set_time(now);
+            server.update(now);
+            for (i, c) in clients.iter_mut().enumerate() {
+                c.update(now, &mut |t| bot_input(1, i as u32, t));
+            }
+        }
+    };
+    step(&mut server, &mut clients, 1_000);
+    assert!(clients.iter().all(|c| c.state() == ClientState::Playing));
+
+    // Long into the match the tickets have expired; player 1 drops and returns from a new address.
+    server.set_wall_clock(5_000);
+    clients[1] = connect(1, 11);
+    step(&mut server, &mut clients, 3_000);
+    assert_eq!(clients[1].state(), ClientState::Playing, "the returning player was refused");
+    assert!(server.stats().reconnects > 0);
+
+    // Someone else with an expired ticket for the never-used slot 2 is refused.
+    clients.push(connect(2, 12));
+    step(&mut server, &mut clients, 1_000);
+    assert_eq!(clients[2].state(), ClientState::Rejected(REJECT_AUTH));
+    // So is an expired ticket for slot 0 issued to a different player.
+    clients[2] = connect(0, 99);
+    step(&mut server, &mut clients, 1_000);
+    assert_eq!(clients[2].state(), ClientState::Rejected(REJECT_AUTH));
+    assert_eq!(clients[0].state(), ClientState::Playing);
+}

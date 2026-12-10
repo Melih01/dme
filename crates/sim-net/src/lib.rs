@@ -11,10 +11,10 @@
 pub mod auth;
 pub mod bits;
 pub mod client;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(any(not(target_family = "wasm"), target_os = "emscripten"))]
 pub mod host;
 pub mod limit;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(any(not(target_family = "wasm"), target_os = "emscripten"))]
 pub mod metrics;
 pub mod proto;
 pub mod server;

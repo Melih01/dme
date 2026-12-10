@@ -85,3 +85,14 @@ Other methods: `connect_quic(address, cert)`, `connect_to_server(address)` (plai
 `social_json`, `social_command`,
 `friend_code_valid`) and QR helpers (`qr_matrix`, `qr_decode`, `native_qr_*`).
 See the `client_class!` and `ClientCore` docs in `crates/sim-godot/src/lib.rs` for details.
+
+## Web export
+
+A Godot web export can load the extension as a wasm side module (target
+`wasm32-unknown-emscripten`, nightly Rust with `-Zbuild-std=std,panic_abort`, Emscripten 3.1.74,
+the `godot` crate's `experimental-wasm` and `experimental-wasm-nothreads` features, and the
+"Extensions Support" export option without thread support). The browser has no UDP sockets, so on
+this target `sim-quic` is a stand-in that never connects: offline simulations (`start_offline`)
+work, `connect_quic`, `connect_lobby` and `social_connect` return `false`. The `godot` crate
+0.5.6 fails a size check on 32-bit targets; pin 0.5.5 for web builds
+(`cargo update -p godot --precise 0.5.5`).

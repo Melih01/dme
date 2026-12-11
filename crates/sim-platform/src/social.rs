@@ -142,6 +142,10 @@ pub const MAX_ROOM_PLAYERS: u8 = 4;
 const LIST_ROOMS: usize = 15;
 /// A session that receives no packets for this long is closed (the client pings once per second).
 const SESSION_TIMEOUT_MS: u64 = 15_000;
+/// A player whose session timed out keeps their room seat this long, so a backgrounded browser
+/// tab (which stops sending) or a brief outage does not dissolve the room; logging in again in
+/// time puts them back in it.
+const ROOM_GRACE_MS: u64 = 60_000;
 const MAX_SESSIONS: usize = 10_000;
 const MAX_ROOMS: usize = 2_000;
 /// How long a match invite stays valid.
@@ -247,6 +251,8 @@ pub(crate) struct Social<A> {
     online: HashMap<u64, A>,
     rooms: BTreeMap<u32, Room>,
     room_of: HashMap<u64, u32>,
+    /// Room members whose session timed out: player → time of the timeout (see `ROOM_GRACE_MS`).
+    away: HashMap<u64, u64>,
     /// Pending match invites: (inviter, invitee) → expiry time.
     invites: BTreeMap<(u64, u64), u64>,
     /// Party rooms whose pending invites decreased: check whether their match can start.
@@ -274,6 +280,7 @@ impl<A: Copy + Eq + std::hash::Hash> Social<A> {
             online: HashMap::new(),
             rooms: BTreeMap::new(),
             room_of: HashMap::new(),
+            away: HashMap::new(),
             invites: BTreeMap::new(),
             party_checks: Vec::new(),
             rng: Rng::new(seed, 23),
@@ -756,6 +763,7 @@ impl<A: Copy + Eq + std::hash::Hash> Social<A> {
     /// Removes the player from their room; if the owner leaves, ownership passes to the next
     /// member, and an empty room is deleted.
     fn leave(&mut self, player: u64) -> bool {
+        self.away.remove(&player);
         let Some(id) = self.room_of.remove(&player) else { return false };
         self.invites.retain(|(a, _), _| *a != player);
         let room = self.rooms.get_mut(&id).unwrap();
@@ -794,9 +802,31 @@ impl<A: Copy + Eq + std::hash::Hash> Social<A> {
                 // A player in a match does not drop out of their room: the lobby connection may
                 // have dropped during the match.
                 let playing = self.room_of.get(&session.player).is_some_and(|r| self.rooms[r].playing.is_some());
-                if !playing || self.accounts.block(session.player) == Block::Banned {
+                if self.accounts.block(session.player) == Block::Banned {
                     self.leave(session.player);
+                } else if !playing && self.room_of.contains_key(&session.player) {
+                    self.away.insert(session.player, now_ms);
                 }
+            }
+        }
+        // Players who came back keep their seat; the others leave once the grace period is over.
+        let mut gone = Vec::new();
+        let online = &self.online;
+        self.away.retain(|player, since| {
+            if online.contains_key(player) {
+                return false;
+            }
+            let over = now_ms.saturating_sub(*since) >= ROOM_GRACE_MS;
+            if over {
+                gone.push(*player);
+            }
+            !over
+        });
+        for player in gone {
+            // A room whose match started meanwhile keeps its members, as above.
+            let playing = self.room_of.get(&player).is_some_and(|r| self.rooms[r].playing.is_some());
+            if !playing {
+                self.leave(player);
             }
         }
         let online = &self.online;
@@ -1580,6 +1610,62 @@ pub fn describe_result(code: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn social_with_room(members: &[u64]) -> Social<u32> {
+        let mut s: Social<u32> = Social::new(Box::new(crate::accounts::Accounts::in_memory()), 1);
+        for (i, p) in members.iter().enumerate() {
+            let addr = i as u32 + 1;
+            s.online.insert(*p, addr);
+            s.sessions.insert(addr, Session { player: *p, last_ms: 0, last_seq: 0, last_result: 0, slots: SLOTS - 1, search: Vec::new() });
+            s.room_of.insert(*p, 9);
+        }
+        let room = Room { name: "r".into(), owner: members[0], max: 4, public: false, members: members.to_vec(), playing: None, created_ms: 0, party: false };
+        s.rooms.insert(9, room);
+        s
+    }
+
+    #[test]
+    fn timed_out_host_keeps_the_room_for_the_grace_period() {
+        let mut s = social_with_room(&[7, 8]);
+        // Player 8 keeps pinging; the host (7) goes silent (backgrounded tab).
+        s.sessions.get_mut(&2).unwrap().last_ms = SESSION_TIMEOUT_MS;
+        s.update(SESSION_TIMEOUT_MS).unwrap();
+        assert!(!s.online.contains_key(&7));
+        assert_eq!(s.rooms[&9].members, vec![7, 8]);
+        assert_eq!(s.rooms[&9].owner, 7);
+        // The host logs in again within the grace period: still in the room, still its owner.
+        s.online.insert(7, 3);
+        s.sessions.insert(3, Session { player: 7, last_ms: SESSION_TIMEOUT_MS + 30_000, last_seq: 0, last_result: 0, slots: SLOTS - 1, search: Vec::new() });
+        s.sessions.get_mut(&2).unwrap().last_ms = SESSION_TIMEOUT_MS + 30_000;
+        s.update(SESSION_TIMEOUT_MS + 30_000).unwrap();
+        s.sessions.get_mut(&2).unwrap().last_ms = SESSION_TIMEOUT_MS + ROOM_GRACE_MS + 1;
+        s.sessions.get_mut(&3).unwrap().last_ms = SESSION_TIMEOUT_MS + ROOM_GRACE_MS + 1;
+        s.update(SESSION_TIMEOUT_MS + ROOM_GRACE_MS + 1).unwrap();
+        assert_eq!(s.rooms[&9].members, vec![7, 8]);
+        assert_eq!(s.rooms[&9].owner, 7);
+        assert!(s.away.is_empty());
+    }
+
+    #[test]
+    fn player_who_does_not_return_leaves_after_the_grace_period() {
+        let mut s = social_with_room(&[7, 8]);
+        s.sessions.get_mut(&2).unwrap().last_ms = SESSION_TIMEOUT_MS;
+        s.update(SESSION_TIMEOUT_MS).unwrap();
+        assert_eq!(s.rooms[&9].members, vec![7, 8]);
+        let later = SESSION_TIMEOUT_MS + ROOM_GRACE_MS;
+        s.sessions.get_mut(&2).unwrap().last_ms = later;
+        s.update(later).unwrap();
+        // Ownership passes to the member who stayed.
+        assert_eq!(s.rooms[&9].members, vec![8]);
+        assert_eq!(s.rooms[&9].owner, 8);
+        assert!(!s.room_of.contains_key(&7));
+        // A lone member who never returns: the room is deleted.
+        let mut s = social_with_room(&[7]);
+        s.update(SESSION_TIMEOUT_MS).unwrap();
+        assert!(s.rooms.contains_key(&9));
+        s.update(SESSION_TIMEOUT_MS + ROOM_GRACE_MS).unwrap();
+        assert!(s.rooms.is_empty());
+    }
 
     #[test]
     fn reader_rejects_truncated_input() {

@@ -74,6 +74,11 @@ impl GodotBinding for DriftBinding {
         DriftInput { thrust_x: (move_x * 1000.0) as i16, thrust_z: (move_z * 1000.0) as i16, buttons: buttons as u8, _pad: [0; 3] }
     }
 
+    /// `[1]`: start turning (held until the next command or a new match).
+    fn make_command(prev: &DriftInput, args: &[i32]) -> Option<DriftInput> {
+        (args.first() == Some(&1)).then_some(DriftInput { buttons: BTN_TURN, ..*prev })
+    }
+
     fn collect_views(sim: &Sim<Drift>, emit: &mut dyn FnMut(u32, u32, Vec3, Quat)) {
         for (e, ship) in sim.world.frame.iter::<Ship>() {
             emit(e.index, KIND_SHIP, Vec3::from_array(ship.pos), Quat::from_rotation_y(ship.yaw));
@@ -160,4 +165,23 @@ fn bridge_plays_a_second_game_online() {
     assert!(report.ticks > 30);
     // A few ticks may pass without input at start and while leaving; most of the match must have been played with input.
     assert!(report.missed_inputs < 10, "too many inputs missed: {}", report.missed_inputs);
+}
+
+#[test]
+fn last_command_is_not_carried_into_the_next_match() {
+    let mut core: ClientCore<DriftBinding> = ClientCore::new();
+    core.start_offline(1, 5);
+    assert!(core.send_command(&[1]));
+    for _ in 0..30 {
+        core.process(1.0 / 30.0);
+    }
+    let (_, _, turned) = view(&core.views(), 0);
+    assert!(turned.abs() > 0.01, "the command did not run");
+    // A new match (e.g. leaving after a resign command): the held command must not run in it.
+    core.start_offline(1, 6);
+    for _ in 0..30 {
+        core.process(1.0 / 30.0);
+    }
+    let (_, _, yaw) = view(&core.views(), 0);
+    assert_eq!(yaw, 0.0, "the previous match's command ran in the new match");
 }

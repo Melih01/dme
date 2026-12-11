@@ -646,6 +646,10 @@ impl<B: GodotBinding> ClientCore<B> {
 
     fn reset_views(&mut self) {
         self.commands.clear();
+        // The held input may be the last command of the previous match (e.g. a resign): carried
+        // into a new match, its sequence number would differ from the new simulation's and the
+        // command would run again on the first tick. Start from the plain input instead.
+        self.rebuild_input();
         self.smoother.clear();
         self.scratch = None;
         self.prev.clear();

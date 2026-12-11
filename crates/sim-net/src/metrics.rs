@@ -98,8 +98,12 @@ pub struct MatchMeter {
 
 impl MatchMeter {
     pub fn start() -> Self {
+        // Built in place: `..MatchMeter::default()` would create (and drop) a temporary meter,
+        // whose `Drop` counted a finished match and undid the `matches` increment below.
+        let mut meter = MatchMeter::default();
+        meter.local = vec![0; BUCKETS];
         global().matches.fetch_add(1, Ordering::Relaxed);
-        MatchMeter { local: vec![0; BUCKETS], ..MatchMeter::default() }
+        meter
     }
 
     pub fn tick(&mut self, us: u64) {
@@ -310,6 +314,19 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_matches_are_counted() {
+        // The registry is process-wide: other tests may run matches meanwhile, so only this
+        // meter's own effect is checked, with the counters read before and after.
+        let g = global();
+        let (m0, f0) = (g.matches.load(Ordering::Relaxed), g.matches_finished.load(Ordering::Relaxed));
+        let meter = MatchMeter::start();
+        assert!(g.matches.load(Ordering::Relaxed) >= m0 + 1, "a running match is counted");
+        assert_eq!(g.matches_finished.load(Ordering::Relaxed), f0, "starting is not finishing");
+        drop(meter);
+        assert!(g.matches_finished.load(Ordering::Relaxed) >= f0 + 1);
+    }
 
     #[test]
     fn percentiles_from_buckets() {

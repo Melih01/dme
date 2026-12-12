@@ -236,6 +236,12 @@ where
         &self.matchmaker
     }
 
+    /// Places matches on match hosts on other machines (see `cluster` and `Matchmaker::with_cluster`).
+    pub fn with_cluster(mut self, cluster: crate::cluster::ClusterServer, local_fallback: bool) -> Self {
+        self.matchmaker = self.matchmaker.with_cluster(cluster, local_fallback);
+        self
+    }
+
     /// Number of players waiting in the queue (not yet assigned).
     pub fn waiting(&self) -> usize {
         self.waiting.len()

@@ -15,6 +15,26 @@ use std::time::Duration;
 /// Sampling interval.
 pub const SAMPLE_SECONDS: u64 = 5;
 
+/// Match hosts registered with this lobby (a JSON array), shown as `hosts` on the status page.
+static HOSTS: Mutex<Option<String>> = Mutex::new(None);
+
+/// Sets the `hosts` field of the status page (lobby with a cluster).
+pub fn set_hosts(json: String) {
+    *HOSTS.lock().unwrap() = Some(json);
+}
+
+/// The latest sample as JSON, with the match hosts when there are any.
+fn status_json(sample: &Sample) -> String {
+    let body = sample.to_json();
+    match HOSTS.lock().unwrap().as_ref() {
+        Some(hosts) => match body.strip_suffix('}') {
+            Some(head) => format!("{head},\"hosts\":{hosts}}}"),
+            None => body,
+        },
+        None => body,
+    }
+}
+
 /// Starts the sampler and (if requested) the status server. The returned shared value is the latest sample.
 pub fn start(status_port: u16, metrics_log: &str) -> std::io::Result<Arc<Mutex<Sample>>> {
     let latest = Arc::new(Mutex::new(Sample::default()));
@@ -49,7 +69,7 @@ pub fn start(status_port: u16, metrics_log: &str) -> std::io::Result<Arc<Mutex<S
                 // The request content is irrelevant; only part of the header is read and discarded.
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf);
-                let body = shared.lock().unwrap().to_json();
+                let body = status_json(&shared.lock().unwrap());
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -102,5 +122,18 @@ mod tests {
         assert_eq!(json_number(&j, "tick_p99_us"), Some(812.0));
         assert_eq!(json_number(&j, "cpu_pct"), Some(41.5));
         assert_eq!(json_number(&j, "rss_mb"), None, "empty outside Linux");
+    }
+
+    #[test]
+    fn hosts_are_appended() {
+        set_hosts("[{\"name\":\"m1\"}]".into());
+        let j = status_json(&Sample::default());
+        assert!(j.ends_with(",\"hosts\":[{\"name\":\"m1\"}]}"), "{j}");
+        assert!(serde_json_like(&j));
+    }
+
+    /// Cheap well-formedness check: balanced braces and brackets.
+    fn serde_json_like(j: &str) -> bool {
+        j.matches('{').count() == j.matches('}').count() && j.matches('[').count() == j.matches(']').count()
     }
 }

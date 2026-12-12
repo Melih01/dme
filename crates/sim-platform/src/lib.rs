@@ -10,6 +10,7 @@
 //! bridge are not written; they cannot be verified without the respective SDKs and accounts.
 
 pub mod accounts;
+pub mod cluster;
 pub mod lobby;
 pub mod remote;
 pub mod social;
@@ -19,7 +20,7 @@ use sim_math::Rng;
 use sim_net::host::{spawn_match, spawn_match_on, MatchHandle, MatchLimits, MatchReport};
 use sim_quic::{Identity, QuicServer};
 use sim_net::{Auth, JoinTicket, NetServer, ServerConfig, TicketBytes, UdpTransport};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 
@@ -128,7 +129,24 @@ pub struct Matchmaker<G: Game> {
     next_match_id: u64,
     /// If set, matches are opened over encrypted QUIC with this identity; otherwise plain UDP (tests only).
     identity: Option<Identity>,
+    /// Match hosts on other machines (see `cluster`); `None`: every match runs in this process.
+    cluster: Option<cluster::ClusterServer>,
+    /// With a cluster: whether matches may still open in this process when no host has room.
+    local_fallback: bool,
+    /// Matches sent to a host and not confirmed yet: their players get tickets once the host answers.
+    pending: BTreeMap<u64, Pending>,
+    /// Matches confirmed running on a host.
+    remote: BTreeSet<u64>,
+    /// Reports from hosts waiting for the next `reap`.
+    finished: Vec<(u64, MatchReport)>,
     _game: PhantomData<G>,
+}
+
+/// Players of a match that is being opened on a match host.
+struct Pending {
+    players: Vec<PlayerId>,
+    /// Quick-match pool to put the players back into if the match cannot be opened (rooms: none).
+    requeue: Option<InputKind>,
 }
 
 impl<G: Game> Matchmaker<G>
@@ -153,6 +171,11 @@ where
             running: Vec::new(),
             next_match_id: 1,
             identity: None,
+            cluster: None,
+            local_fallback: true,
+            pending: BTreeMap::new(),
+            remote: BTreeSet::new(),
+            finished: Vec::new(),
             _game: PhantomData,
         }
     }
@@ -163,6 +186,21 @@ where
     pub fn with_quic(mut self, identity: Identity) -> Self {
         self.identity = Some(identity);
         self
+    }
+
+    /// Places matches on the match hosts that register with `cluster`. With `local_fallback` a match
+    /// opens in this process when no host has room (handy while migrating); without it players wait
+    /// in the queue. Match numbers start from the current time, so a restarted lobby never reuses
+    /// the number of a match that is still running on a host.
+    pub fn with_cluster(mut self, cluster: cluster::ClusterServer, local_fallback: bool) -> Self {
+        self.next_match_id = self.next_match_id.max(now_unix_secs() * 1000);
+        self.cluster = Some(cluster);
+        self.local_fallback = local_fallback;
+        self
+    }
+
+    pub fn cluster(&self) -> Option<&cluster::ClusterServer> {
+        self.cluster.as_ref()
     }
 
     /// Flexible filling: even if `players_per_match` players have not accumulated in the queue, if at least
@@ -203,8 +241,9 @@ where
         self.queues.get(&kind).map_or(0, |q| q.len())
     }
 
+    /// Open matches, local and on hosts (including those still being opened).
     pub fn running_matches(&self) -> usize {
-        self.running.len()
+        self.running.len() + self.remote.len() + self.pending.len()
     }
 
     /// Opens a match server on a single port.
@@ -240,6 +279,7 @@ where
     /// Opens matches from full pools. Returns the number of matches opened.
     pub fn update(&mut self, now_unix: u64) -> std::io::Result<usize> {
         self.set_time(now_unix);
+        self.poll_cluster();
         let max = self.config.players_per_match as usize;
         let min = self.min_players as usize;
         let mut opened = 0;
@@ -260,7 +300,7 @@ where
                 };
                 let players: Vec<PlayerId> = queue.iter().take(n).copied().collect();
                 // If the match cannot be opened (e.g. no ports left), the players stay queued.
-                self.open_match(&players, now_unix)?;
+                self.open_players(&players, now_unix, Some(kind))?;
                 self.queues.get_mut(&kind).unwrap().drain(..n);
                 for p in &players {
                     self.queued_at.remove(p);
@@ -273,12 +313,39 @@ where
 
     /// Immediately opens a match with the given players (slots in this order) and issues each a ticket;
     /// ignores the queue. Used by rooms. Returns the match ID.
+    /// With a cluster the players' assignments appear once the host confirms the match (within
+    /// milliseconds); until then they count as busy.
     pub fn open_match(&mut self, players: &[PlayerId], now_unix: u64) -> std::io::Result<u64> {
+        self.open_players(players, now_unix, None)
+    }
+
+    fn open_players(&mut self, players: &[PlayerId], now_unix: u64, requeue: Option<InputKind>) -> std::io::Result<u64> {
         self.set_time(now_unix);
         if players.is_empty() || players.len() > u8::MAX as usize {
             return Err(std::io::Error::other("a match requires 1-255 players"));
         }
         let match_id = self.next_match_id;
+        if let Some(cluster) = &mut self.cluster {
+            if let Some(host) = cluster.pick_host(None) {
+                let request = cluster::OpenRequest {
+                    match_id,
+                    players: players.len() as u8,
+                    checksum_interval: self.config.checksum_interval,
+                    timeout_ms: self.config.client_timeout_ms,
+                    max_seconds: self.config.limits.max_seconds,
+                    empty_timeout_ms: self.config.limits.empty_timeout_ms,
+                    start_timeout_ms: self.config.limits.start_timeout_ms,
+                };
+                if cluster.open(host, &request) {
+                    self.next_match_id += 1;
+                    self.pending.insert(match_id, Pending { players: players.to_vec(), requeue });
+                    return Ok(match_id);
+                }
+            }
+            if !self.local_fallback {
+                return Err(std::io::Error::other("no match host has room"));
+            }
+        }
         let server = ServerConfig {
             session: SessionConfig { seed: self.rng.next_u64(), players: players.len() as u8 },
             checksum_interval: self.config.checksum_interval,
@@ -303,9 +370,70 @@ where
         Ok(match_id)
     }
 
+    /// Handles what the match hosts reported: confirmed matches hand out tickets, failed ones put
+    /// their players back in the queue, finished and lost ones free their players.
+    fn poll_cluster(&mut self) {
+        let Some(cluster) = &mut self.cluster else { return };
+        for event in cluster.poll() {
+            match event {
+                cluster::ClusterEvent::Opened { match_id, addr } => {
+                    let Some(pending) = self.pending.remove(&match_id) else { continue };
+                    for (slot, player) in pending.players.iter().enumerate() {
+                        let ticket = JoinTicket {
+                            match_id,
+                            slot: slot as u8,
+                            player_id: player.0,
+                            expires_unix: self.now_unix + self.config.ticket_lifetime_secs,
+                        };
+                        self.assignments
+                            .insert(*player, Assignment { match_id, addr, slot: slot as u8, ticket: ticket.sign(&self.key) });
+                    }
+                    self.remote.insert(match_id);
+                }
+                cluster::ClusterEvent::Failed { match_id } => self.abandon(match_id),
+                cluster::ClusterEvent::Finished { match_id, report } => {
+                    self.pending.remove(&match_id);
+                    self.remote.remove(&match_id);
+                    self.assignments.retain(|_, a| a.match_id != match_id);
+                    // Also kept when the lobby does not know the match (it started before a lobby
+                    // restart): its result still has to be stored.
+                    self.finished.push((match_id, *report));
+                }
+                cluster::ClusterEvent::Lost { match_ids } => {
+                    for match_id in match_ids {
+                        if self.pending.contains_key(&match_id) {
+                            self.abandon(match_id);
+                        } else if self.remote.remove(&match_id) {
+                            self.assignments.retain(|_, a| a.match_id != match_id);
+                            self.finished.push((match_id, cluster::empty_report()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A match that could not be opened: quick-match players go back to the front of their queue,
+    /// a room's match ends without a result (the room can start again).
+    fn abandon(&mut self, match_id: u64) {
+        let Some(pending) = self.pending.remove(&match_id) else { return };
+        match pending.requeue {
+            Some(kind) => {
+                let queue = self.queues.entry(kind).or_default();
+                for player in pending.players.iter().rev() {
+                    queue.push_front(*player);
+                    self.queued_at.insert(*player, 0);
+                }
+            }
+            None => self.finished.push((match_id, cluster::empty_report())),
+        }
+    }
+
     /// Is the player queued or in a match?
     pub fn is_busy(&self, player: PlayerId) -> bool {
-        self.assignments.contains_key(&player) || self.queues.values().any(|q| q.contains(&player))
+        self.assignments.contains_key(&player)
+            || self.queues.values().any(|q| q.contains(&player))
+            || self.pending.values().any(|p| p.players.contains(&player))
     }
 
     /// Advances the clock used for tickets handed out again by [`Matchmaker::assignment`].
@@ -330,7 +458,7 @@ where
 
     /// Collects finished matches and lets their players queue again.
     pub fn reap(&mut self) -> Vec<(u64, MatchReport)> {
-        let mut done = Vec::new();
+        let mut done = std::mem::take(&mut self.finished);
         let mut i = 0;
         while i < self.running.len() {
             if self.running[i].1.is_finished() {
@@ -345,9 +473,12 @@ where
         done
     }
 
-    /// Stops all matches.
+    /// Stops the matches running in this process. Matches on hosts keep running; their results
+    /// reach the lobby once it is back.
     pub fn shutdown(&mut self) -> Vec<(u64, MatchReport)> {
         self.assignments.clear();
+        self.pending.clear();
+        self.remote.clear();
         let mut done: Vec<_> = self.running.drain(..).map(|(id, h)| (id, h.stop())).collect();
         done.sort_by_key(|d| d.0);
         done

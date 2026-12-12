@@ -47,6 +47,18 @@
 //!   --results-dir dir         each match's replay and signed result (`<start>-<id>.replay|json`)
 //!   --results-url url         posts results to the backend (e.g. http://127.0.0.1:8082/internal/matches?server=eu1)
 //!
+//! Cluster (lobby and matches on different machines, see `sim_platform::cluster`):
+//!   lobby:      --cluster-listen 0.0.0.0:7795 [--local-fallback]
+//!               match hosts register on this TCP port; matches go to the least loaded host. With
+//!               `--local-fallback` matches still open in the lobby process when no host has room.
+//!               The status page lists the hosts under `hosts`.
+//!   match host: <game>-server --match-host --identity prefix --lobby-control <lobby>:7795
+//!                             --match-ports 8000-8099 [--public-ip <ip>] [--name m1] [--capacity N]
+//!                             [--drain-file path] [--exit-when-drained] [--status-port 8092]
+//!               Same identity files as the lobby. `--public-ip` is announced to players (default:
+//!               the address the host reaches the lobby from). While `--drain-file` exists the host
+//!               takes no new matches; with `--exit-when-drained` it exits once its matches ended.
+//!
 //! Example:
 //!   mygame-server --lobby --identity srv --port 7777 --public-ip <public IP>
 //!       --match-ports 7900-7999 --status-port 8090 --metrics-log /var/lib/dme/metrics-mygame.jsonl
@@ -178,6 +190,21 @@ where
         .map_err(std::io::Error::other)?
         .with_account_store(accounts, social_seed)
         .with_fill(min_players, fill_wait);
+    let cluster_listen: String = arg("--cluster-listen", String::new());
+    if !cluster_listen.is_empty() {
+        let Ok(cluster_addr) = cluster_listen.parse::<std::net::SocketAddr>() else {
+            eprintln!("--cluster-listen must be an address such as 0.0.0.0:7795");
+            std::process::exit(2);
+        };
+        let cluster = sim_platform::cluster::ClusterServer::bind(cluster_addr, sim_platform::cluster::cluster_key(&identity.key))?;
+        let fallback = flag("--local-fallback");
+        println!(
+            "cluster: match hosts register on TCP {}; matches in this process when no host has room: {}",
+            cluster.local_addr(),
+            if fallback { "yes" } else { "no" }
+        );
+        lobby = lobby.with_cluster(cluster, fallback);
+    }
     println!(
         "{}-server lobby listening on QUIC at {}; quick match: {min_players}-{players} players per match; accounts: {accounts_label} ({} accounts); dev identity: {}",
         G::NAME,
@@ -189,6 +216,7 @@ where
     let seconds: u64 = arg("--seconds", 0);
     let start = Instant::now();
     let mut last_report = u64::MAX;
+    let mut last_hosts = u64::MAX;
     let mut last_summary = (0, 0, sim_platform::social::SocialStats::default());
     loop {
         let now = start.elapsed().as_millis() as u64;
@@ -201,6 +229,12 @@ where
                 }
             }
             Err(e) => eprintln!("failed to open match: {e}"),
+        }
+        if let Some(cluster) = lobby.matchmaker().cluster() {
+            if now / 1000 != last_hosts {
+                last_hosts = now / 1000;
+                crate::status::set_hosts(cluster.hosts_json());
+            }
         }
         // The status line is printed once a minute and whenever something changes (keeps the log small).
         let summary = (lobby.waiting(), lobby.matchmaker().running_matches(), lobby.social_stats());
@@ -257,10 +291,108 @@ fn report_match(run: u64, id: u64, r: &sim_net::host::MatchReport, results_dir: 
     Ok(())
 }
 
-/// Starts the metrics sampler and, if requested, the status page.
-fn start_status() -> std::io::Result<()> {
-    crate::status::start(arg("--status-port", 0), &arg("--metrics-log", String::new()))?;
+/// Match host mode: runs the matches a remote lobby places here.
+fn run_match_host<G: Game>(latest: std::sync::Arc<std::sync::Mutex<sim_net::metrics::Sample>>) -> std::io::Result<()>
+where
+    NetServer<G, UdpTransport>: Send,
+    NetServer<G, QuicServer>: Send,
+{
+    let identity_prefix: String = arg("--identity", String::new());
+    let lobby_control: String = arg("--lobby-control", String::new());
+    let ports = arg("--match-ports", String::new());
+    let ports = ports.split_once('-').map(|(a, b)| (a.parse::<u16>(), b.parse::<u16>()));
+    let (Some((Ok(first), Ok(last))), false, false) = (ports, identity_prefix.is_empty(), lobby_control.is_empty()) else {
+        eprintln!("--match-host requires --identity <prefix>, --lobby-control <host:port> and --match-ports first-last");
+        std::process::exit(2);
+    };
+    if first == 0 || first > last {
+        eprintln!("--match-ports must be in first-last form (e.g. 8000-8099)");
+        std::process::exit(2);
+    }
+    let identity = load_or_create_identity(&identity_prefix)?;
+    let range = (last - first) as u32 + 1;
+    let capacity: u16 = arg("--capacity", range.min(u16::MAX as u32) as u16).min(range.min(u16::MAX as u32) as u16);
+    let default_name = std::fs::read_to_string("/etc/hostname").map(|n| n.trim().to_string()).unwrap_or_default();
+    let name: String = arg("--name", if default_name.is_empty() { "match-host".to_string() } else { default_name });
+    let info = sim_platform::cluster::HostInfo {
+        name: name.chars().take(64).collect(),
+        public_ip: arg("--public-ip", std::net::Ipv4Addr::UNSPECIFIED.into()),
+        first_port: first,
+        last_port: last,
+        capacity,
+    };
+    // Seeds and session secrets come from the secret key and the time, as in the lobby.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos());
+    let mut mix = identity.key.clone();
+    mix.extend_from_slice(&nanos.to_le_bytes());
+    let digest = sim_platform::lobby::ticket_key(&Identity { certificate: Vec::new(), key: mix });
+    let seed = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    let mut host: sim_platform::cluster::MatchHost<G> = sim_platform::cluster::MatchHost::new(
+        &lobby_control,
+        sim_platform::cluster::cluster_key(&identity.key),
+        sim_platform::lobby::ticket_key(&identity),
+        Some(identity),
+        info.clone(),
+        std::net::Ipv4Addr::UNSPECIFIED.into(),
+        seed,
+    );
+    println!(
+        "{}-server match host {}: lobby {lobby_control}, matches on UDP {first}-{last}, capacity {capacity}, announced address {}",
+        G::NAME,
+        info.name,
+        if info.public_ip.is_unspecified() { "as seen by the lobby".to_string() } else { info.public_ip.to_string() }
+    );
+    let drain_file: String = arg("--drain-file", String::new());
+    let exit_when_drained = flag("--exit-when-drained");
+    let seconds: u64 = arg("--seconds", 0);
+    let start = Instant::now();
+    let mut last_check = u64::MAX;
+    let mut last_summary = (usize::MAX, false, false);
+    loop {
+        let now = start.elapsed().as_millis() as u64;
+        if now / 1000 != last_check {
+            last_check = now / 1000;
+            if !drain_file.is_empty() {
+                let draining = std::path::Path::new(&drain_file).exists();
+                if draining != host.draining() {
+                    println!("{}", if draining { "draining: no new matches" } else { "drain lifted: taking matches" });
+                    host.set_draining(draining);
+                }
+            }
+            let cpu = latest.lock().unwrap().cpu_pct.unwrap_or(0.0);
+            host.set_cpu_permille((cpu * 10.0).max(0.0) as u32);
+        }
+        for (id, r) in host.update() {
+            report_match(0, id, &r, "")?;
+        }
+        let summary = (host.running(), host.is_connected(), host.draining());
+        if summary != last_summary {
+            last_summary = summary;
+            println!("t={:>4}s open matches={} lobby connected={} draining={}", now / 1000, summary.0, summary.1, summary.2);
+        }
+        if exit_when_drained && host.draining() && host.running() == 0 {
+            println!("drained; exiting");
+            // One more round so the last reports leave the buffers.
+            for _ in 0..50 {
+                host.update();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return Ok(());
+        }
+        if seconds > 0 && now >= seconds * 1000 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for (id, r) in host.shutdown() {
+        report_match(0, id, &r, "")?;
+    }
     Ok(())
+}
+
+/// Starts the metrics sampler and, if requested, the status page.
+fn start_status() -> std::io::Result<std::sync::Arc<std::sync::Mutex<sim_net::metrics::Sample>>> {
+    crate::status::start(arg("--status-port", 0), &arg("--metrics-log", String::new()))
 }
 
 /// Entry point of the server binary; reads the command line and hosts game `G`.
@@ -272,9 +404,12 @@ where
     let port: u16 = arg("--port", 7777);
     let players: u8 = arg("--players", 2);
     let seed: u64 = arg("--seed", 1);
-    start_status()?;
+    let latest = start_status()?;
     if flag("--lobby") {
         return run_lobby::<G>(port, players);
+    }
+    if flag("--match-host") {
+        return run_match_host::<G>(latest);
     }
 
     let config = ServerConfig {

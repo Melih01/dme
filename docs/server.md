@@ -49,6 +49,41 @@ mygame-bot --lobby 127.0.0.1:7777 --cert srv.cert.der --id 1
 Clients must trust the server certificate: embed `srv.cert.der` in the game and pass it to
 `connect_lobby` / `connect_quic`. Keep the identity across redeploys or every client breaks.
 
+## Lobby and matches on different machines
+
+With `--cluster-listen` the lobby only does matchmaking and hands each match to a **match host**
+on another machine. Matches no longer stop when the lobby restarts, and capacity grows by starting
+more hosts. Without the flag everything runs in one process as before.
+
+```sh
+# lobby machine (next to dme-api and PostgreSQL)
+mygame-server --lobby --identity srv --port 7777 --players 4 --max-seconds 600 \
+  --cluster-listen 0.0.0.0:7795 --status-port 8090 --results-dir results \
+  --accounts-url http://127.0.0.1:8082 --results-url "http://127.0.0.1:8082/internal/matches?server=main"
+# each match machine: a copy of srv.cert.der and srv.key.der from the lobby
+mygame-server --match-host --identity srv --lobby-control <lobby ip>:7795 \
+  --match-ports 8000-8099 --public-ip <this machine's ip> --name m1 \
+  --drain-file /var/lib/mygame/drain --status-port 8092
+```
+
+| Flag | Meaning |
+|---|---|
+| `--cluster-listen addr` | Lobby: TCP port match hosts register on. Allow it only from the match hosts' addresses. |
+| `--local-fallback` | Lobby: open matches in its own process when no host has room (useful while migrating). |
+| `--match-host` | Run matches for a remote lobby. Needs the lobby's identity files. |
+| `--lobby-control host:port` | The lobby's `--cluster-listen` address; the host reconnects on its own. |
+| `--public-ip`, `--name`, `--capacity` | Address announced to players (default: as the lobby sees the host), label, most matches at once (default: size of the port range). |
+| `--drain-file path` | While the file exists the host takes no new matches (`touch` to drain, `rm` to resume). |
+| `--exit-when-drained` | Exit once draining and empty (for updates without dropping matches). |
+
+How it works: the host connects to the lobby and proves it holds the server identity (a key derived
+from `srv.key.der` authenticates every control frame), reports its load every 2 s, and opens the
+matches the lobby sends to the least loaded host. Players get tickets for that host, which verifies
+them itself. Finished results and replays travel back to the lobby, which stores and forwards them
+as before, also for matches that ended while the lobby was down. The lobby's status page lists the
+hosts under `hosts` (name, address, running/capacity, CPU, draining, last heartbeat). A host that
+goes silent for 10 s is dropped and its players are released. See `sim_platform::cluster`.
+
 ## Load testing
 
 ```sh

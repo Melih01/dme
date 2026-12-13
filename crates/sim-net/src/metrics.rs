@@ -82,7 +82,6 @@ pub fn global() -> &'static ServerMetrics {
 }
 
 /// The last values a match thread wrote to the registry; only differences are added.
-#[derive(Default)]
 pub struct MatchMeter {
     players: i64,
     packets_in: u64,
@@ -99,7 +98,20 @@ pub struct MatchMeter {
 impl MatchMeter {
     pub fn start() -> Self {
         global().matches.fetch_add(1, Ordering::Relaxed);
-        MatchMeter { local: vec![0; BUCKETS], ..MatchMeter::default() }
+        // Every field is spelled out: a `..Default::default()` here would build a second meter
+        // and drop it at once, counting a match as finished (the status page then showed -1
+        // running matches after the first match ended).
+        MatchMeter {
+            players: 0,
+            packets_in: 0,
+            packets_bad: 0,
+            rate_limited: 0,
+            inputs_invalid: 0,
+            missed_inputs: 0,
+            desync_reports: 0,
+            auth_rejected: 0,
+            local: vec![0; BUCKETS],
+        }
     }
 
     pub fn tick(&mut self, us: u64) {
@@ -310,6 +322,16 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_match_counts_as_finished_once_when_it_ends() {
+        let finished = || global().matches_finished.load(Ordering::Relaxed);
+        let before = finished();
+        let meter = MatchMeter::start();
+        assert_eq!(finished(), before, "starting a match must not count one as finished");
+        drop(meter);
+        assert_eq!(finished(), before + 1);
+    }
 
     #[test]
     fn percentiles_from_buckets() {

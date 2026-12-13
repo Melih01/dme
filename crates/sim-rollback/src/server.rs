@@ -1,5 +1,5 @@
 use crate::Replay;
-use sim_core::{Game, SessionConfig, Sim};
+use sim_core::{Game, Referee, SessionConfig, Sim};
 use std::collections::BTreeMap;
 
 /// Result of `ServerSession::submit`.
@@ -31,10 +31,26 @@ pub struct ServerSession<G: Game> {
     invalid_inputs: Vec<u64>,
     /// Match outcome read from the server's own simulation (`Game::outcome`).
     outcome: Option<Vec<i64>>,
+    /// Keeper of hidden information (`Game::referee`); `history` holds its public inputs.
+    referee: Option<Box<dyn Referee<G>>>,
+}
+
+/// Unpredictable 64 bits from the OS-seeded hasher keys (no extra dependency). Used only for the
+/// referee's secrets, never inside the simulation.
+fn os_entropy() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(0x5eed);
+    h.finish()
 }
 
 impl<G: Game> ServerSession<G> {
     pub fn new(config: SessionConfig, checksum_interval: u32) -> Self {
+        Self::with_entropy(config, checksum_interval, os_entropy())
+    }
+
+    /// Like `new`, with explicit referee entropy (tests and reproducible tools).
+    pub fn with_entropy(config: SessionConfig, checksum_interval: u32, entropy: u64) -> Self {
         let n = config.players as usize;
         ServerSession {
             sim: Sim::new(config),
@@ -48,6 +64,20 @@ impl<G: Game> ServerSession<G> {
             missed_inputs: 0,
             invalid_inputs: vec![0; n],
             outcome: None,
+            referee: G::referee(&config, entropy),
+        }
+    }
+
+    /// True if the game hides information through a referee.
+    pub fn has_referee(&self) -> bool {
+        self.referee.is_some()
+    }
+
+    /// The referee's private data for `player` at the current tick (empty without a referee).
+    pub fn private_view(&self, player: usize) -> Vec<u8> {
+        match &self.referee {
+            Some(r) => r.private_view(&self.sim.world, player),
+            None => Vec::new(),
         }
     }
 
@@ -152,6 +182,9 @@ impl<G: Game> ServerSession<G> {
             };
             self.last[p] = input;
             inputs.push(input);
+        }
+        if let Some(referee) = &mut self.referee {
+            referee.referee(&self.sim.world, &mut inputs);
         }
         self.sim.step(&inputs);
         self.history.push(inputs);

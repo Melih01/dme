@@ -20,6 +20,8 @@ pub const CHUNK_SIZE: usize = 1000;
 pub const MAX_FRAMES_PER_PACKET: usize = 64;
 pub const MAX_INPUTS_PER_PACKET: usize = 32;
 pub const MAX_MISSING_PER_ACK: usize = 128;
+/// Largest private view (`ServerMsg::Private`), so it always fits in one packet.
+pub const MAX_PRIVATE_BYTES: usize = 1024;
 /// Largest accepted state transfer (guards against corrupt length fields).
 pub const MAX_SNAPSHOT_BYTES: usize = 64 << 20;
 
@@ -70,6 +72,8 @@ pub enum ServerMsg<I> {
         checksums: Vec<(u32, u64)>,
     },
     SnapshotChunk { id: u32, tick: u32, total_len: u32, index: u16, payload: Vec<u8> },
+    /// Data only this client may see (`Referee::private_view`), as of the state at `tick`.
+    Private { tick: u32, data: Vec<u8> },
 }
 
 /// Block size used when searching for matches in delta encoding.
@@ -376,6 +380,14 @@ impl<I: Pod> ServerMsg<I> {
                 w.bytes(payload);
                 w.finish()
             }
+            ServerMsg::Private { tick, data } => {
+                let mut w = header(5);
+                w.varint(*tick as u64);
+                let n = data.len().min(MAX_PRIVATE_BYTES);
+                w.u16(n as u16);
+                w.bytes(&data[..n]);
+                w.finish()
+            }
         }
     }
 
@@ -430,6 +442,16 @@ impl<I: Pod> ServerMsg<I> {
                 r.bytes(&mut payload)?;
                 ServerMsg::SnapshotChunk { id, tick, total_len, index, payload }
             }
+            5 => {
+                let tick = r.varint32()?;
+                let len = r.u16()? as usize;
+                if len > MAX_PRIVATE_BYTES {
+                    return Err(DecodeError);
+                }
+                let mut data = vec![0u8; len];
+                r.bytes(&mut data)?;
+                ServerMsg::Private { tick, data }
+            }
             _ => return Err(DecodeError),
         })
     }
@@ -469,6 +491,8 @@ mod tests {
             ServerMsg::Frames { server_tick: 503, echo_ms: 12, first_tick: 500, frames, checksums: vec![(480, u64::MAX), (510, 3)] },
             ServerMsg::Frames { server_tick: 1, echo_ms: 0, first_tick: 0, frames: vec![], checksums: vec![] },
             ServerMsg::SnapshotChunk { id: 3, tick: 900, total_len: 5000, index: 4, payload: vec![7; CHUNK_SIZE] },
+            ServerMsg::Private { tick: 77, data: vec![1, 2, 3, 250] },
+            ServerMsg::Private { tick: 0, data: vec![] },
         ];
         for m in msgs {
             let bytes = m.encode();

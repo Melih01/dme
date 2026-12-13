@@ -82,6 +82,9 @@ struct Peer<A> {
     last_seen_ms: u64,
     echo_ms: u32,
     snapshot: Option<SnapshotSend>,
+    /// Last private view sent and when (referee games only).
+    private_sent: Vec<u8>,
+    private_ms: u64,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -136,6 +139,8 @@ const HEARTBEAT_MS: u64 = 50;
 const FRAME_REDUNDANCY: u32 = 2;
 /// If the ack does not advance for this long, unacknowledged frames are resent from the start.
 const RESEND_AFTER_MS: u64 = 120;
+/// An unchanged private view is repeated this often (it is sent unreliably).
+const PRIVATE_REPEAT_MS: u64 = 400;
 
 impl<G: Game, T: Transport> NetServer<G, T> {
     pub fn new(transport: T, config: ServerConfig) -> Self {
@@ -291,6 +296,8 @@ impl<G: Game, T: Transport> NetServer<G, T> {
                     last_seen_ms: now_ms,
                     echo_ms: 0,
                     snapshot: None,
+                    private_sent: Vec::new(),
+                    private_ms: 0,
                 });
                 self.session.set_connected(slot, true);
             }
@@ -359,6 +366,8 @@ impl<G: Game, T: Transport> NetServer<G, T> {
             last_seen_ms: now_ms,
             echo_ms: 0,
             snapshot: None,
+            private_sent: Vec::new(),
+            private_ms: 0,
         });
         self.session.set_connected(slot, true);
         self.welcome(slot);
@@ -594,7 +603,26 @@ impl<G: Game, T: Transport> NetServer<G, T> {
                 // Empty frame packets are sent even before the match starts; this is how the
                 // client knows the server is alive.
                 self.send_frames(slot, now_ms);
+                self.send_private(slot, now_ms);
             }
         }
+    }
+
+    /// Sends the referee's private view to one player when it changed, and repeats it now and
+    /// then, since it travels unreliably. Nothing is sent for games without a referee.
+    fn send_private(&mut self, slot: usize, now_ms: u64) {
+        if !self.session.has_referee() {
+            return;
+        }
+        let data = self.session.private_view(slot);
+        let tick = self.session.tick();
+        let peer = self.peers[slot].as_mut().unwrap();
+        if data == peer.private_sent && now_ms.saturating_sub(peer.private_ms) < PRIVATE_REPEAT_MS {
+            return;
+        }
+        peer.private_ms = now_ms;
+        peer.private_sent = data.clone();
+        let addr = peer.addr;
+        self.send(addr, &ServerMsg::Private { tick, data });
     }
 }

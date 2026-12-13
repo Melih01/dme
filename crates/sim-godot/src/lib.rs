@@ -17,7 +17,7 @@
 
 use sim_platform::lobby::{LobbyClient, LobbyStatus};
 use sim_platform::social::SocialClient;
-use sim_core::{Game, SessionConfig, Sim};
+use sim_core::{Game, Referee, SessionConfig, Sim};
 use sim_math::{Quat, Vec3};
 use sim_net::{ClientConfig, ClientState, NetClient, UdpTransport};
 use sim_quic::QuicClient;
@@ -165,8 +165,9 @@ macro_rules! with_client {
 
 enum Mode<G: Game> {
     Idle,
-    /// Offline, in-process simulation (for developing scenes and rendering).
-    Offline { sim: Sim<G>, accumulator_ms: f64 },
+    /// Offline, in-process simulation (practice matches, developing scenes). The client is its
+    /// own authority here, so it also runs the game's referee, if any.
+    Offline { sim: Sim<G>, accumulator_ms: f64, referee: Option<Box<dyn Referee<G>>> },
     /// In the matchmaking lobby: once assigned, connects to the match with the same certificate.
     Lobby { client: Box<LobbyClient<QuicClient>>, certificate: Vec<u8> },
     Online(Box<Net<G>>),
@@ -312,12 +313,15 @@ impl<B: GodotBinding> ClientCore<B> {
         let scratch = &mut self.scratch;
         let observed = match &mut self.mode {
             Mode::Idle | Mode::Lobby { .. } => None,
-            Mode::Offline { sim, accumulator_ms } => {
+            Mode::Offline { sim, accumulator_ms, referee } => {
                 *accumulator_ms += delta * 1000.0;
                 // Don't try to catch up on accumulated time after a long pause.
                 let mut budget = 8;
                 while *accumulator_ms >= self.tick_ms && budget > 0 {
-                    let inputs = vec![input; sim.config().players as usize];
+                    let mut inputs = vec![input; sim.config().players as usize];
+                    if let Some(r) = referee {
+                        r.referee(&sim.world, &mut inputs);
+                    }
                     sim.step(&inputs);
                     *accumulator_ms -= self.tick_ms;
                     budget -= 1;
@@ -374,7 +378,14 @@ impl<B: GodotBinding> ClientCore<B> {
 
     pub fn start_offline(&mut self, players: i32, seed: i64) {
         let config = SessionConfig { seed: seed as u64, players: players.clamp(1, 16) as u8 };
-        self.mode = Mode::Offline { sim: Sim::new(config), accumulator_ms: 0.0 };
+        let entropy = {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_i64(seed);
+            h.finish()
+        };
+        let referee = <B::Game as Game>::referee(&config, entropy);
+        self.mode = Mode::Offline { sim: Sim::new(config), accumulator_ms: 0.0, referee };
         self.reset_views();
     }
 
@@ -508,6 +519,16 @@ impl<B: GodotBinding> ClientCore<B> {
             Mode::Online(net) => {
                 with_client!(net.as_ref(), c => c.session().map(|s| B::info(s.sim()))).unwrap_or_default()
             }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Private data for the local player from the game's referee (`Referee::private_view`):
+    /// their own hidden information, e.g. the cards in their hand. Empty without a referee.
+    pub fn private_info(&self) -> Vec<u8> {
+        match &self.mode {
+            Mode::Offline { sim, referee: Some(r), .. } => r.private_view(&sim.world, 0),
+            Mode::Online(net) => with_client!(net.as_ref(), c => c.private_view().1.to_vec()),
             _ => Vec::new(),
         }
     }
@@ -766,6 +787,13 @@ macro_rules! client_class {
             #[func]
             fn game_info(&self) -> ::godot::prelude::PackedFloat32Array {
                 ::godot::prelude::PackedFloat32Array::from(self.core.info().as_slice())
+            }
+
+            /// The local player's private data from the game's referee (hidden information
+            /// only this player may see, such as their hand). Empty for games without one.
+            #[func]
+            fn private_info(&self) -> ::godot::prelude::PackedByteArray {
+                ::godot::prelude::PackedByteArray::from(self.core.private_info().as_slice())
             }
 
             /// The bridge's `process` time: [last frame, longest recent frame] (ms).

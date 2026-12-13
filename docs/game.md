@@ -64,3 +64,37 @@ Author static colliders in a Godot scene, export them with `tools/godot/export_c
 (box, sphere, capsule, convex hull, triangle mesh), embed the file with `include_str!`, set
 `CONTENT = LEVEL.as_bytes()` and call
 `sim_core::physics::level::Level::parse(LEVEL)?.insert_into(&mut world.physics)` in `init`.
+
+## Hidden information (referee)
+
+Every client simulates the whole world, so anything in the `World` or in confirmed inputs is
+visible to a modified client. Games with secrets (card hands, deck order, face-down moves, fog of
+war) implement a **referee**, which runs only on the authority (the server, or the client itself
+in an offline match):
+
+```rust
+impl Game for MyGame {
+    // ...
+    fn referee(config: &SessionConfig, entropy: u64) -> Option<Box<dyn Referee<Self>>> {
+        Some(Box::new(MyReferee::new(config, entropy)))   // entropy: secret randomness
+    }
+    /// Own raw input is not what gets simulated, so predict like a remote player.
+    fn predict_local(_input: &Input) -> Option<Input> { None }
+}
+
+impl Referee<MyGame> for MyReferee {
+    /// Raw inputs in, public inputs out (in place), once per tick before it is simulated.
+    fn referee(&mut self, world: &World, inputs: &mut [Input]) { /* ... */ }
+    /// Data only `player` receives (e.g. their hand); never enters the simulation.
+    fn private_view(&self, world: &World, player: usize) -> Vec<u8> { /* ... */ }
+}
+```
+
+- Raw inputs travel only from a player to the server. The server stores, broadcasts and replays
+  the referee's public inputs, so the shared state never contains a secret before the referee
+  reveals it.
+- The referee is ordinary Rust (any collections, its own RNG seeded from `entropy`); it is not
+  snapshotted. Keep secrets out of `SessionConfig::seed`, which every client knows.
+- Clients read their private view with `NetClient::private_view()` (Godot: `private_info()`); it
+  is resent when it changes and every 400 ms, at most `sim_net::proto::MAX_PRIVATE_BYTES`.
+- Games without a referee behave exactly as before.

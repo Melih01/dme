@@ -243,6 +243,38 @@ pub struct SocialStats {
     pub room_matches: u64,
 }
 
+/// Where an online player is, for the operator's view of the lobby ([`crate::lobby::LobbyServer::online_players`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OnlineState {
+    /// Signed in, not in a room, queue or match.
+    Menu,
+    /// In a room that is not playing.
+    Room,
+    /// Waiting in the quick-match queue.
+    Queue,
+    /// Playing a match.
+    Match,
+}
+
+impl OnlineState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnlineState::Menu => "menu",
+            OnlineState::Room => "room",
+            OnlineState::Queue => "queue",
+            OnlineState::Match => "match",
+        }
+    }
+}
+
+/// A player who is signed in to the lobby or in its queue or matches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnlinePlayer {
+    pub id: u64,
+    pub name: String,
+    pub state: OnlineState,
+}
+
 /// The lobby's social state: sessions, accounts, rooms.
 pub(crate) struct Social<A> {
     accounts: Box<dyn AccountStore>,
@@ -849,6 +881,33 @@ impl<A: Copy + Eq + std::hash::Hash> Social<A> {
 
     pub(crate) fn save(&mut self) -> std::io::Result<()> {
         self.accounts.save()
+    }
+
+    /// Everyone signed in (social session) plus everyone queued or in a match, sorted by name.
+    pub(crate) fn online_players<G: Game>(&self, matchmaker: &Matchmaker<G>) -> Vec<OnlinePlayer>
+    where
+        NetServer<G, UdpTransport>: Send,
+        NetServer<G, QuicServer>: Send,
+    {
+        let busy: BTreeMap<u64, bool> = matchmaker.busy_players().into_iter().map(|(p, m)| (p.0, m)).collect();
+        let mut ids: Vec<u64> = self.online.keys().copied().chain(busy.keys().copied()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut out: Vec<OnlinePlayer> = ids
+            .into_iter()
+            .map(|id| {
+                let state = match (self.room_of.get(&id), busy.get(&id)) {
+                    (Some(room), _) if self.rooms[room].playing.is_some() => OnlineState::Match,
+                    (_, Some(true)) => OnlineState::Match,
+                    (_, Some(false)) => OnlineState::Queue,
+                    (Some(_), None) => OnlineState::Room,
+                    (None, None) => OnlineState::Menu,
+                };
+                OnlinePlayer { id, name: self.accounts.name(id).to_string(), state }
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        out
     }
 
     fn friend_status<G: Game>(&self, id: u64, matchmaker: &Matchmaker<G>) -> (u8, u32)

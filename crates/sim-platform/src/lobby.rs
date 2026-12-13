@@ -221,6 +221,12 @@ where
         self.social.stats()
     }
 
+    /// Who is online right now and where (menu, room, queue, match), sorted by name. For the
+    /// operator (the status server's `/online`); never sent to players.
+    pub fn online_players(&self) -> Vec<crate::social::OnlinePlayer> {
+        self.social.online_players(&self.matchmaker)
+    }
+
     /// Writes account changes to disk immediately (called on shutdown).
     pub fn save(&mut self) -> std::io::Result<()> {
         self.social.save()

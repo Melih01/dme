@@ -230,11 +230,12 @@ where
             }
             Err(e) => eprintln!("failed to open match: {e}"),
         }
-        if let Some(cluster) = lobby.matchmaker().cluster() {
-            if now / 1000 != last_hosts {
-                last_hosts = now / 1000;
+        if now / 1000 != last_hosts {
+            last_hosts = now / 1000;
+            if let Some(cluster) = lobby.matchmaker().cluster() {
                 crate::status::set_hosts(cluster.hosts_json());
             }
+            crate::status::set_online(&lobby.online_players());
         }
         // The status line is printed once a minute and whenever something changes (keeps the log small).
         let summary = (lobby.waiting(), lobby.matchmaker().running_matches(), lobby.social_stats());

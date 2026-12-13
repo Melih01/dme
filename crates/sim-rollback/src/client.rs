@@ -151,7 +151,9 @@ impl<G: Game> ClientSession<G> {
             Some((_, c)) => c.clone(),
             None => self.last_confirmed.clone(),
         };
-        v[self.local] = local;
+        if let Some(own) = G::predict_local(&local) {
+            v[self.local] = own;
+        }
         v
     }
 

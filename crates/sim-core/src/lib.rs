@@ -82,6 +82,48 @@ pub trait Game: Sized + 'static {
     fn outcome(_world: &World, _time_up: bool) -> Option<Vec<i64>> {
         None
     }
+
+    /// Creates the game's referee for one match, or `None` (the default) for games without
+    /// hidden information. Called by whoever is the authority: the server, or the client itself
+    /// in an offline match. `entropy` is unpredictable randomness that is never sent to clients
+    /// (unlike `config.seed`), e.g. for shuffling secret decks. See `Referee`.
+    fn referee(_config: &SessionConfig, _entropy: u64) -> Option<Box<dyn Referee<Self>>> {
+        None
+    }
+
+    /// The input the client predicts for its own slot while the server has not confirmed it yet.
+    /// `None` predicts like a remote player (the last confirmed input is repeated); games with a
+    /// referee usually want that, because their public input is decided by the referee. Default:
+    /// the local input itself.
+    fn predict_local(input: &Self::Input) -> Option<Self::Input> {
+        Some(*input)
+    }
+}
+
+/// Server-side keeper of hidden information (card hands, deck order, face-down moves).
+///
+/// Rollback clients simulate the whole world, so everything in the `World` and in the confirmed
+/// inputs is visible to a modified client. A referee keeps secrets out of both: players send
+/// their raw inputs only to the authority, the referee turns them into the *public* inputs that
+/// every peer (and the server's own simulation) steps with, and reveals secrets by writing them
+/// into public inputs only when the rules make them public. Each player can additionally receive
+/// private data (their own hand) through `private_view`, which never enters the simulation.
+///
+/// The referee itself is not part of the simulation: it may keep any state (`Vec`, `HashMap`,
+/// its own RNG seeded from `entropy`), it is not snapshotted, and replays contain only public
+/// inputs. It must be deterministic only in the sense that the public inputs it produces fully
+/// determine the simulation.
+pub trait Referee<G: Game>: Send {
+    /// Called once per tick before the tick is simulated, with `world` at that tick and the raw
+    /// inputs of every player (sanitized; a missing or disconnected player's input is repeated
+    /// or default as usual). Rewrite `inputs` in place into the public inputs.
+    fn referee(&mut self, world: &World, inputs: &mut [G::Input]);
+
+    /// Private data for `player` after the latest tick; sent only to that player. Keep it small
+    /// (it travels in one packet, at most `MAX_PRIVATE_BYTES` in `sim-net`). Default: nothing.
+    fn private_view(&self, _world: &World, _player: usize) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// A restorable copy of the entire simulation.

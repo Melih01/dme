@@ -118,6 +118,8 @@ pub struct NetClient<G: Game, T: Transport> {
     /// Local inputs sampled ahead of time for future ticks.
     scheduled: BTreeMap<u32, G::Input>,
     last_local: G::Input,
+    /// Latest private view from the server: (tick, data).
+    private: Option<(u32, Vec<u8>)>,
     stats: NetStats,
 }
 
@@ -148,7 +150,17 @@ impl<G: Game, T: Transport> NetClient<G, T> {
             last_delay_change_ms: 0,
             scheduled: BTreeMap::new(),
             last_local: G::Input::default(),
+            private: None,
             stats: NetStats::default(),
+        }
+    }
+
+    /// The latest private data the server's referee sent to this player (`Referee::private_view`)
+    /// and the tick it describes; empty for games without a referee.
+    pub fn private_view(&self) -> (u32, &[u8]) {
+        match &self.private {
+            Some((tick, data)) => (*tick, data),
+            None => (0, &[]),
         }
     }
 
@@ -383,6 +395,12 @@ impl<G: Game, T: Transport> NetClient<G, T> {
             }
             Ok(ServerMsg::SnapshotChunk { id, tick, total_len, index, payload }) => {
                 self.on_chunk(id, tick, total_len, index, payload, now_ms)
+            }
+            Ok(ServerMsg::Private { tick, data }) => {
+                // Packets can be reordered: keep the newest.
+                if self.private.as_ref().is_none_or(|(t, _)| tick >= *t) {
+                    self.private = Some((tick, data));
+                }
             }
             // A frames packet that arrives before Welcome (jitter can reorder) cannot be decoded
             // because the player count is unknown; it is not counted as bad, the server resends.

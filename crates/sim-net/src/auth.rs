@@ -80,6 +80,17 @@ impl JoinTicket {
 
     /// Verifies the signature, the match, and the expiry.
     pub fn verify(bytes: &TicketBytes, auth: &Auth, now_unix: u64) -> Result<JoinTicket, TicketError> {
+        let ticket = Self::verify_any_age(bytes, auth)?;
+        if now_unix > ticket.expires_unix {
+            return Err(TicketError::Expired);
+        }
+        Ok(ticket)
+    }
+
+    /// Verifies the signature and the match but not the expiry. Only for a player returning to
+    /// the slot they already hold (the server checks that separately): expiry limits joining a
+    /// match, not staying in it.
+    pub fn verify_any_age(bytes: &TicketBytes, auth: &Auth) -> Result<JoinTicket, TicketError> {
         let (body, mac) = bytes.split_at(25);
         // `blake3::Hash` comparison is constant-time.
         let expected = blake3::keyed_hash(&auth.key, body);
@@ -95,9 +106,6 @@ impl JoinTicket {
         };
         if ticket.match_id != auth.match_id {
             return Err(TicketError::WrongMatch);
-        }
-        if now_unix > ticket.expires_unix {
-            return Err(TicketError::Expired);
         }
         Ok(ticket)
     }

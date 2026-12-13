@@ -5,6 +5,9 @@ edition = "2021"
 
 [dependencies]
 sim-net.workspace = true
+
+# The browser has no UDP sockets: on Emscripten the crate is a stand-in that never connects.
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }

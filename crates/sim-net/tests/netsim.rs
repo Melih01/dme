@@ -444,7 +444,7 @@ fn match_result_comes_from_server_simulation() {
 
 /// A ticket's expiry only limits the first join: a player whose connection drops late in a long
 /// match comes back (from a new address) with the ticket it started with, which has expired by
-/// then. A stranger's expired ticket for an empty slot is still refused.
+/// then, and the slot's session token. A stranger's expired ticket for an empty slot is still refused.
 #[test]
 fn returning_player_rejoins_with_an_expired_ticket() {
     use sim_net::proto::REJECT_AUTH;
@@ -457,10 +457,11 @@ fn returning_player_rejoins_with_an_expired_ticket() {
     let addr = server_ep.id();
     let mut server = Server::new(server_ep, ServerConfig { auth: Some(auth), ..server_config(3) });
     server.set_wall_clock(900);
-    let connect = |slot: u8, player: u64| -> Client {
-        let config = ClientConfig { ticket: Some(ticket(slot, player)), ..ClientConfig::default() };
+    let connect_with = |slot: u8, player: u64, token: u64| -> Client {
+        let config = ClientConfig { ticket: Some(ticket(slot, player)), token, ..ClientConfig::default() };
         NetClient::new(net.endpoint(LinkConditions::PERFECT), addr, config)
     };
+    let connect = |slot: u8, player: u64| connect_with(slot, player, 0);
     let mut clients = vec![connect(0, 10), connect(1, 11)];
     let mut now = 0;
     let mut step = |server: &mut Server, clients: &mut Vec<Client>, ms: u64| {
@@ -476,9 +477,11 @@ fn returning_player_rejoins_with_an_expired_ticket() {
     step(&mut server, &mut clients, 1_000);
     assert!(clients.iter().all(|c| c.state() == ClientState::Playing));
 
-    // Long into the match the tickets have expired; player 1 drops and returns from a new address.
+    // Long into the match the tickets have expired; player 1 drops and returns from a new address
+    // with its ticket and the slot's session token.
     server.set_wall_clock(5_000);
-    clients[1] = connect(1, 11);
+    let token = clients[1].token();
+    clients[1] = connect_with(1, 11, token);
     step(&mut server, &mut clients, 3_000);
     assert_eq!(clients[1].state(), ClientState::Playing, "the returning player was refused");
     assert!(server.stats().reconnects > 0);

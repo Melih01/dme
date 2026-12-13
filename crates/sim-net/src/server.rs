@@ -243,18 +243,16 @@ impl<G: Game, T: Transport> NetServer<G, T> {
     }
 
     /// Ticketed join: the slot comes from the ticket; a player returning with the same ticket gets their slot back.
-    ///
-    /// Expiry only limits the first join. A player who already holds the slot may come back with
-    /// the same ticket after it expired (a client reconnects with the ticket it started with, e.g.
-    /// after a network drop late in a long match); the signature, match and player still have to match.
-    fn on_hello_with_ticket(&mut self, from: T::Addr, ticket: Option<TicketBytes>, auth: Auth, now_ms: u64) {
+    /// An expired ticket is still accepted from a player returning to the slot they hold, if they
+    /// also present that slot's session token: the ticket's lifetime limits joining, and a player
+    /// who loses the connection late in a match (a backgrounded browser tab, a network outage) must
+    /// be able to come back.
+    fn on_hello_with_ticket(&mut self, from: T::Addr, token: u64, ticket: Option<TicketBytes>, auth: Auth, now_ms: u64) {
         let verified = ticket.and_then(|t| match JoinTicket::verify(&t, &auth, self.wall_clock_unix) {
-            Ok(ticket) => Some(ticket),
-            Err(TicketError::Expired) => JoinTicket::verify(&t, &auth, 0).ok().filter(|ticket| {
-                self.peers
-                    .get(ticket.slot as usize)
-                    .and_then(|p| p.as_ref())
-                    .is_some_and(|p| p.player_id == ticket.player_id)
+            Ok(v) => Some(v),
+            Err(TicketError::Expired) => JoinTicket::verify_any_age(&t, &auth).ok().filter(|v| {
+                token != 0
+                    && self.peers.get(v.slot as usize).and_then(|p| p.as_ref()).is_some_and(|p| p.token == token && p.player_id == v.player_id)
             }),
             Err(_) => None,
         });
@@ -311,7 +309,7 @@ impl<G: Game, T: Transport> NetServer<G, T> {
             return;
         }
         if let Some(auth) = self.config.auth {
-            self.on_hello_with_ticket(from, ticket, auth, now_ms);
+            self.on_hello_with_ticket(from, token, ticket, auth, now_ms);
             return;
         }
         // Repeated Hello from the same address (the Welcome may have been lost).

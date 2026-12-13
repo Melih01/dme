@@ -124,6 +124,8 @@ fn matches_are_placed_on_registered_hosts() {
     assert!(mm.update(unix_now()).is_err());
     assert_eq!(mm.queued(InputKind::Touch), 2);
     assert!(mm.is_busy(PlayerId(5)));
+    let busy = mm.busy_players();
+    assert!(busy.contains(&(PlayerId(1), true)) && busy.contains(&(PlayerId(5), false)), "{busy:?}");
 
     // The players join the hosts with their tickets and play; the hosts verify the tickets.
     let mut bots = Vec::new();

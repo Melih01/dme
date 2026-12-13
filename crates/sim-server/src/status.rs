@@ -4,6 +4,10 @@
 //! JSON. It can be exposed publicly behind a reverse proxy; the load test also reads resource usage
 //! from here. Read-only: it never changes anything.
 //!
+//! A lobby also answers `GET /online` with the players online right now (`{"online":[{"id",
+//! "name","state"}]}`, state `menu`, `room`, `queue` or `match`). That names players: a public
+//! reverse proxy must pass only `/status` (rewrite every path to it).
+//!
 //! `--metrics-log file`: each sample is appended as one JSON line (for analyzing long runs).
 
 use sim_net::metrics::{Sample, Sampler};
@@ -21,6 +25,42 @@ static HOSTS: Mutex<Option<String>> = Mutex::new(None);
 /// Sets the `hosts` field of the status page (lobby with a cluster).
 pub fn set_hosts(json: String) {
     *HOSTS.lock().unwrap() = Some(json);
+}
+
+/// Players online in this lobby (a JSON array), served at `/online`.
+static ONLINE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Sets the list served at `/online` (lobby).
+pub fn set_online(players: &[sim_platform::social::OnlinePlayer]) {
+    let items: Vec<String> = players
+        .iter()
+        .map(|p| format!("{{\"id\":{},\"name\":{},\"state\":\"{}\"}}", p.id, json_string(&p.name), p.state.as_str()))
+        .collect();
+    *ONLINE.lock().unwrap() = Some(format!("[{}]", items.join(",")));
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The body of a request for `path`: `/online` gives the online players, anything else the sample.
+fn body_for(path: &str, sample: &Sample) -> String {
+    if path == "/online" {
+        let list = ONLINE.lock().unwrap().clone().unwrap_or_else(|| "[]".into());
+        return format!("{{\"online\":{list}}}");
+    }
+    status_json(sample)
 }
 
 /// The latest sample as JSON, with the match hosts when there are any.
@@ -68,8 +108,10 @@ pub fn start(status_port: u16, metrics_log: &str) -> std::io::Result<Arc<Mutex<S
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                 // The request content is irrelevant; only part of the header is read and discarded.
                 let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let body = status_json(&shared.lock().unwrap());
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let path = head.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/");
+                let body = body_for(path, &shared.lock().unwrap());
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -135,5 +177,19 @@ mod tests {
     /// Cheap well-formedness check: balanced braces and brackets.
     fn serde_json_like(j: &str) -> bool {
         j.matches('{').count() == j.matches('}').count() && j.matches('[').count() == j.matches(']').count()
+    }
+
+    #[test]
+    fn online_players_are_served_only_at_their_path() {
+        use sim_platform::social::{OnlinePlayer, OnlineState};
+        set_online(&[
+            OnlinePlayer { id: 7, name: "Ada \"A\"".into(), state: OnlineState::Match },
+            OnlinePlayer { id: 9, name: "Bo".into(), state: OnlineState::Menu },
+        ]);
+        let online = body_for("/online", &Sample::default());
+        assert!(online.starts_with("{\"online\":[{\"id\":7,\"name\":\"Ada \\\"A\\\"\",\"state\":\"match\"}"), "{online}");
+        assert!(online.contains("{\"id\":9,\"name\":\"Bo\",\"state\":\"menu\"}"));
+        let status = body_for("/status", &Sample::default());
+        assert!(!status.contains("Bo"), "the public status must not name players");
     }
 }

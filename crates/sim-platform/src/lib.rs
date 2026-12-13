@@ -429,6 +429,21 @@ where
         }
     }
 
+    /// Players in a match (assigned, or waiting for a match host to open theirs) and players in a
+    /// queue, each with `true` when in a match. Sorted by player.
+    pub fn busy_players(&self) -> Vec<(PlayerId, bool)> {
+        let mut out: BTreeMap<PlayerId, bool> = BTreeMap::new();
+        for q in self.queues.values() {
+            for p in q {
+                out.insert(*p, false);
+            }
+        }
+        for p in self.pending.values().flat_map(|p| p.players.iter()).chain(self.assignments.keys()) {
+            out.insert(*p, true);
+        }
+        out.into_iter().collect()
+    }
+
     /// Is the player queued or in a match?
     pub fn is_busy(&self, player: PlayerId) -> bool {
         self.assignments.contains_key(&player)

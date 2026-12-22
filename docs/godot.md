@@ -73,7 +73,7 @@ First-person games also send view angles: implement `GodotBinding::make_aimed_in
 move_z, buttons, yaw, pitch)` and call `client.set_aim(yaw, pitch)` (radians) next to `set_input`.
 
 Other methods: `connect_quic(address, cert)`, `connect_to_server(address)` (plain UDP, dev),
-`set_ticket(bytes)`, `stop()`, `state()`, `reject_reason()`, `local_slot()`, `net_stats()`,
+`set_ticket(bytes)`, `stop()`, `state()`, `reject_reason()`, `lobby_waiting()`, `local_slot()`, `net_stats()`,
 `game_info()`, social features (`social_connect`, `social_sign_up` (new account with a name),
 `social_json`, `social_command`,
 `friend_code_valid`) and QR helpers (`qr_matrix`, `qr_decode`, `native_qr_*`).

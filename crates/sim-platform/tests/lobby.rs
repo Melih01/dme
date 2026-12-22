@@ -160,3 +160,36 @@ fn players_queue_over_the_lobby_and_play_an_encrypted_match() {
     assert_eq!(lobby.matchmaker().queued(InputKind::KeyboardMouse), 0);
     lobby.shutdown();
 }
+
+/// Leaving the queue takes effect at once, even though the client is dropped right after `cancel`
+/// (what a game does when the player presses "cancel"): nobody is matched with a player who left.
+#[test]
+fn a_player_who_cancels_and_disconnects_leaves_the_queue_at_once() {
+    let identity = Identity::generate().unwrap();
+    let mut lobby: LobbyServer<Arena, _> =
+        LobbyServer::quic("127.0.0.1:0".parse().unwrap(), &identity, Box::new(DevIdentity), config(), 7).unwrap();
+    let addr = lobby.local_addr();
+    for round in 0..5 {
+        let mut client =
+            LobbyClient::quic(addr, &identity.certificate, format!("dev:{}", 20 + round).as_bytes(), InputKind::Touch).unwrap();
+        let start = Instant::now();
+        let step = |lobby: &mut LobbyServer<Arena, _>| {
+            lobby.update(start.elapsed().as_millis() as u64, 0).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        while !matches!(client.poll(start.elapsed().as_millis() as u64), LobbyStatus::Queued { .. }) {
+            assert!(start.elapsed() < Duration::from_secs(5), "never queued");
+            step(&mut lobby);
+        }
+        client.cancel();
+        drop(client);
+        let left = Instant::now();
+        while lobby.waiting() > 0 {
+            // Well below the 5 s after which a silent player is dropped anyway.
+            assert!(left.elapsed() < Duration::from_secs(1), "round {round}: still queued after cancelling");
+            step(&mut lobby);
+        }
+    }
+    assert_eq!(lobby.stats().expired, 0);
+    lobby.shutdown();
+}

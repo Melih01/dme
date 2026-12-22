@@ -154,7 +154,29 @@ pub struct QuicClient {
     conn: Arc<Mutex<Option<quinn::Connection>>>,
     endpoint: quinn::Endpoint,
     rx: Receiver<Vec<u8>>,
-    _runtime: tokio::runtime::Runtime,
+    /// Present until `drop`, which shuts it down on a background thread.
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+/// How long a dropped client keeps its connection alive in the background: long enough for the
+/// last datagrams (e.g. "leave the queue", "bye") to reach the socket.
+const FAREWELL: Duration = Duration::from_millis(250);
+
+impl Drop for QuicClient {
+    /// Datagrams are sent by the runtime, not by `send` itself: shutting it down right away would
+    /// lose a message sent just before the drop. The caller (a game's main thread) never waits.
+    fn drop(&mut self) {
+        let Some(runtime) = self.runtime.take() else { return };
+        let endpoint = self.endpoint.clone();
+        let farewell = move || {
+            std::thread::sleep(FAREWELL);
+            endpoint.close(0u32.into(), b"");
+            std::thread::sleep(Duration::from_millis(50));
+            runtime.shutdown_timeout(Duration::from_millis(100));
+        };
+        // If no thread can be started the runtime is simply dropped with the closure.
+        let _ = std::thread::Builder::new().name("quic-farewell".into()).spawn(farewell);
+    }
 }
 
 impl QuicClient {
@@ -196,7 +218,7 @@ impl QuicClient {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
         });
-        Ok(QuicClient { conn, endpoint, rx, _runtime: rt })
+        Ok(QuicClient { conn, endpoint, rx, runtime: Some(rt) })
     }
 
     pub fn is_connected(&self) -> bool {
@@ -221,7 +243,7 @@ impl QuicClient {
     pub fn rebind(&self) -> std::io::Result<()> {
         let bind = if self.endpoint.local_addr()?.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
         // Registering the new socket requires the runtime context.
-        let _guard = self._runtime.enter();
+        let _guard = self.runtime.as_ref().map(|rt| rt.enter());
         self.endpoint.rebind(std::net::UdpSocket::bind(bind)?)
     }
 }

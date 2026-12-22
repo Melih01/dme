@@ -44,6 +44,7 @@
 //!   --metrics-log file.jsonl  one line per 5 s sample (tick P99, CPU, RAM, network counters)
 //! Lobby mode only:
 //!   --max-seconds 600         match time limit; when reached, the result is read from the server's simulation
+//!   --start-timeout 60        a match closes if not every player has connected within this many seconds
 //!   --results-dir dir         each match's replay and signed result (`<start>-<id>.replay|json`)
 //!   --results-url url         posts results to the backend (e.g. http://127.0.0.1:8082/internal/matches?server=eu1)
 //!
@@ -160,7 +161,11 @@ where
         ticket_lifetime_secs: 120,
         checksum_interval: 30,
         client_timeout_ms: 5000,
-        limits: sim_net::host::MatchLimits { max_seconds: arg("--max-seconds", 0), ..Default::default() },
+        limits: sim_net::host::MatchLimits {
+            max_seconds: arg("--max-seconds", 0),
+            start_timeout_ms: arg("--start-timeout", 60u64).saturating_mul(1000),
+            ..Default::default()
+        },
     };
     // Seeds are derived from the secret key and the time: account and room ids cannot be guessed
     // from outside (nobody without the code can enter a private room).

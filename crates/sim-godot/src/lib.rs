@@ -564,6 +564,18 @@ impl<B: GodotBinding> ClientCore<B> {
         }
     }
 
+    /// Players waiting in the lobby's quick-match queue, this one included; 0 while the lobby has
+    /// not answered yet (it may be unreachable), -1 outside the lobby.
+    pub fn lobby_waiting(&self) -> i32 {
+        match &self.mode {
+            Mode::Lobby { client, .. } => match client.status() {
+                LobbyStatus::Queued { waiting } => waiting.max(1) as i32,
+                _ => 0,
+            },
+            _ => -1,
+        }
+    }
+
     /// The local player's slot; -1 if unknown.
     pub fn local_slot(&self) -> i32 {
         match &self.mode {
@@ -697,7 +709,7 @@ pub mod native_qr {
 /// `connect_quic(address, certificate) -> bool`, `set_ticket(bytes) -> bool`,
 /// `connect_lobby(address, certificate, credential, kind) -> bool`, `stop()`, `set_input(move_x, move_z, buttons)`,
 /// `set_aim(yaw, pitch)`,
-/// `views() -> PackedFloat32Array`, `game_info() -> PackedFloat32Array`, `state() -> int`, `local_slot() -> int`,
+/// `views() -> PackedFloat32Array`, `game_info() -> PackedFloat32Array`, `state() -> int`, `lobby_waiting() -> int`, `local_slot() -> int`,
 /// `net_stats() -> PackedFloat32Array`, `social_connect(address, certificate, secret) -> bool`,
 /// `social_close()`, `social_json() -> String`, `social_command(op, arg) -> int`,
 /// `friend_code_valid(code) -> bool`, `qr_matrix(text) -> PackedByteArray`,
@@ -811,6 +823,11 @@ macro_rules! client_class {
             #[func]
             fn reject_reason(&self) -> i32 {
                 self.core.reject_reason()
+            }
+
+            #[func]
+            fn lobby_waiting(&self) -> i32 {
+                self.core.lobby_waiting()
             }
 
             #[func]

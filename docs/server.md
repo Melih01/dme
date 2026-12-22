@@ -40,6 +40,7 @@ mygame-bot --lobby 127.0.0.1:7777 --cert srv.cert.der --id 1
 | `--match-ports a-b` | UDP range for matches; open it (and the lobby port) in the firewall. |
 | `--public-ip` | Address announced for matches; omit to reuse the address the client used for the lobby. |
 | `--max-seconds` | Match time limit; the result comes from `Game::outcome(world, true)`. |
+| `--start-timeout` | A match closes if not every player has connected within this many seconds (default 60). |
 | `--status-port` | `GET /status` returns the latest metrics sample as JSON. Keep it firewalled. |
 | `--metrics-log` | One JSON line every 5 s (tick P99, CPU, RAM, network). |
 | `--results-dir` | Replay and signed result of every match. |
